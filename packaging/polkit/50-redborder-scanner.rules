@@ -1,0 +1,11 @@
+// redborder-webui (managers) and redborder-satellite (proxies) start and stop
+// the scan runs of rb-scanner as systemd units (rb-scanner-run@<id>.service),
+// and nothing else.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        /^rb-scanner-run@[0-9]+\.service$/.test(action.lookup("unit") || "") &&
+        ["start", "stop"].indexOf(action.lookup("verb")) >= 0 &&
+        (subject.user == "webui" || subject.user == "redborder-satellite")) {
+        return polkit.Result.YES;
+    }
+});

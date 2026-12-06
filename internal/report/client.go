@@ -27,7 +27,16 @@ type Client struct {
 	http  *http.Client
 	// Retries for transient errors (network, 5xx).
 	Retries int
+	// Events whose loss would lose results (the hosts found, the end of the
+	// run): retried for this long instead of Retries times, so that a
+	// restart of the webui (an update) does not leave the run orphaned.
+	Persist map[string]time.Duration
+	// Longest wait between two attempts.
+	MaxBackoff time.Duration
 }
+
+// PersistFor is how long the hosts and finish events are retried.
+const PersistFor = 10 * time.Minute
 
 // Reply is the webui answer to any event.
 type Reply struct {
@@ -40,10 +49,12 @@ func NewClient(callbackURL, token string, insecureTLS bool) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecureTLS} //nolint:gosec // cluster-internal self-signed certificate, opt-in per job
 	return &Client{
-		base:    strings.TrimRight(callbackURL, "/"),
-		token:   token,
-		http:    &http.Client{Transport: tr, Timeout: 60 * time.Second},
-		Retries: 4,
+		base:       strings.TrimRight(callbackURL, "/"),
+		token:      token,
+		http:       &http.Client{Transport: tr, Timeout: 60 * time.Second},
+		Retries:    4,
+		Persist:    map[string]time.Duration{"hosts": PersistFor, "finish": PersistFor},
+		MaxBackoff: 30 * time.Second,
 	}
 }
 
@@ -55,14 +66,25 @@ func (c *Client) Post(ctx context.Context, event string, body any) (*Reply, erro
 	}
 	var lastErr error
 	backoff := 2 * time.Second
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	if c.MaxBackoff > 0 && backoff > c.MaxBackoff {
+		backoff = c.MaxBackoff
+	}
+	persist, persistent := c.Persist[event]
+	deadline := time.Now().Add(persist)
+	for attempt := 0; persistent || attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
+			if persistent && time.Now().Add(backoff).After(deadline) {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(backoff):
 			}
 			backoff *= 2
+			if c.MaxBackoff > 0 && backoff > c.MaxBackoff {
+				backoff = c.MaxBackoff
+			}
 		}
 		reply, retry, err := c.post(ctx, event, payload)
 		if err == nil {

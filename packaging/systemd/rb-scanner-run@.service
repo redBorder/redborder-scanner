@@ -1,0 +1,21 @@
+# One scan run (%i: run id), started by "rb-scanner start" on behalf of
+# redborder-webui (managers) or redborder-satellite (proxies). A unit of its
+# own: restarting those services (an update) does not kill the scan.
+# The user that runs it is set by the package (rb-scanner-run@.service.d/user.conf).
+[Unit]
+Description=redBorder scanner run %i
+Documentation=https://github.com/redBorder/redborder-scanner
+# forgotten once it ends, even if it failed: the next run has another id
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/redborder/bin/rb-scanner run -job /var/lib/rb-scanner/runs/%i/job.json -pidfile /var/lib/rb-scanner/runs/%i/pid
+StandardOutput=append:/var/log/rb-scanner/run-%i.log
+StandardError=append:/var/log/rb-scanner/run-%i.log
+# raw sockets for the ICMP/ARP discovery
+AmbientCapabilities=CAP_NET_RAW
+# SIGTERM: the engine stops and reports the run as canceled
+KillMode=mixed
+TimeoutStopSec=60
+Restart=no

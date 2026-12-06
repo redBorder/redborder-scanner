@@ -65,7 +65,8 @@ func Run(parent context.Context, j *job.Job, client Poster, logger *log.Logger) 
 		f := report.Finish{Status: status, Error: msg, HostsTotal: st.total, HostsUp: st.up, DurationS: int(time.Since(start).Seconds())}
 		st.mu.Unlock()
 		// the run context may be canceled: use a fresh one for the last call
-		fctx, fcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		// (retried for a while: the webui may be restarting)
+		fctx, fcancel := context.WithTimeout(context.Background(), report.PersistFor+time.Minute)
 		defer fcancel()
 		if _, err := client.Post(fctx, "finish", f); err != nil {
 			logger.Printf("finish event failed: %v", err)

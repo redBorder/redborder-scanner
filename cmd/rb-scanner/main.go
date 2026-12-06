@@ -8,7 +8,10 @@
 //	rb-scanner version
 //
 // "start" and "cancel" are what redborder-webui calls, locally on a manager
-// or through redborder-satellite on a client proxy.
+// or through redborder-satellite on a client proxy. "start" runs the job as
+// its own systemd unit (rb-scanner-run@<id>.service) when it can, so that
+// restarting the webui or the satellite (an update) does not kill the scans
+// in progress: a detached child would still belong to their cgroup.
 package main
 
 import (
@@ -36,9 +39,16 @@ import (
 	"redborder-scanner/internal/version"
 )
 
+const (
+	defaultStateDir = "/var/lib/rb-scanner"
+	defaultLogDir   = "/var/log/rb-scanner"
+	// template unit of the package: runs "run" on the job of /var/lib/rb-scanner/runs/%i
+	unitTemplate = "/usr/lib/systemd/system/rb-scanner-run@.service"
+)
+
 var (
-	stateDir = envOr("RB_SCANNER_STATE_DIR", "/var/lib/rb-scanner")
-	logDir   = envOr("RB_SCANNER_LOG_DIR", "/var/log/rb-scanner")
+	stateDir = envOr("RB_SCANNER_STATE_DIR", defaultStateDir)
+	logDir   = envOr("RB_SCANNER_LOG_DIR", defaultLogDir)
 )
 
 func envOr(k, def string) string {
@@ -85,8 +95,44 @@ func printJSON(v any) { _ = json.NewEncoder(os.Stdout).Encode(v) }
 
 func runDir(id int64) string { return filepath.Join(stateDir, "runs", strconv.FormatInt(id, 10)) }
 
+func unitName(id int64) string { return fmt.Sprintf("rb-scanner-run@%d.service", id) }
+
+// The runs go to systemd units when the package unit is installed and the
+// default directories are used (the unit has them fixed).
+func useSystemd() bool {
+	if os.Getenv("RB_SCANNER_NO_SYSTEMD") != "" || stateDir != defaultStateDir || logDir != defaultLogDir {
+		return false
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		return false
+	}
+	if _, err := os.Stat(unitTemplate); err != nil {
+		return false
+	}
+	_, err := exec.LookPath("systemctl")
+	return err == nil
+}
+
+// systemctl without asking for a password: the polkit rule of the package
+// lets the webui and satellite users start and stop rb-scanner-run@ units.
+func systemctl(args ...string) ([]byte, error) {
+	return exec.Command("systemctl", append([]string{"--no-ask-password"}, args...)...).CombinedOutput()
+}
+
+// The unit of the run is starting or running (it may not have written its
+// pidfile yet).
+func unitActive(id int64) bool {
+	if !useSystemd() {
+		return false
+	}
+	out, _ := exec.Command("systemctl", "is-active", unitName(id)).Output()
+	state := strings.TrimSpace(string(out))
+	return state == "active" || state == "activating" || state == "deactivating"
+}
+
 // cmdStart validates the job, stores it (0600: it holds the run token) and
-// re-executes itself detached with "run".
+// runs it in the background: as a systemd unit, or re-executing itself
+// detached with "run" when that is not possible.
 func cmdStart(_ []string) error {
 	data, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
 	if err != nil {
@@ -97,7 +143,7 @@ func cmdStart(_ []string) error {
 		return err
 	}
 	dir := runDir(j.RunID)
-	if pid := readPid(dir); pid > 0 && alive(pid) {
+	if pid := readPid(dir); (pid > 0 && alive(pid)) || unitActive(j.RunID) {
 		printJSON(map[string]any{"ok": true, "started": false, "already_running": true, "pid": pid, "run_id": j.RunID})
 		return nil
 	}
@@ -117,6 +163,17 @@ func cmdStart(_ []string) error {
 		return err
 	}
 	defer logFile.Close()
+	if useSystemd() {
+		out, err := systemctl("--no-block", "start", unitName(j.RunID))
+		if err == nil {
+			printJSON(map[string]any{"ok": true, "started": true, "unit": unitName(j.RunID), "run_id": j.RunID,
+				"engine_version": version.Version, "log": logPath})
+			return nil
+		}
+		// not allowed (no polkit rule) or systemd failing: run it detached
+		fmt.Fprintf(logFile, "rb-scanner: cannot start %s (%v: %s), running it detached\n",
+			unitName(j.RunID), err, strings.TrimSpace(string(out)))
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -196,11 +253,26 @@ func cmdCancel(args []string) error {
 	dir := runDir(*id)
 	pid := readPid(dir)
 	if pid <= 0 || !alive(pid) {
+		if unitActive(*id) {
+			// queued or starting: systemd stops it (SIGTERM, it reports "canceled")
+			if out, err := systemctl("stop", unitName(*id)); err != nil {
+				return fmt.Errorf("cannot stop %s: %v: %s", unitName(*id), err, strings.TrimSpace(string(out)))
+			}
+			printJSON(map[string]any{"ok": true, "canceled": true, "run_id": *id})
+			return nil
+		}
+		// nothing to stop: the webui can close the run right away
 		printJSON(map[string]any{"ok": true, "canceled": false, "running": false, "run_id": *id})
 		return nil
 	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		return err
+		// a unit running as another user: systemd can stop it
+		if !useSystemd() {
+			return err
+		}
+		if out, serr := systemctl("stop", unitName(*id)); serr != nil {
+			return fmt.Errorf("cannot stop run %d: %v; %v: %s", *id, err, serr, strings.TrimSpace(string(out)))
+		}
 	}
 	// give it time to report "canceled" itself, then force
 	for i := 0; i < 50 && alive(pid); i++ {
