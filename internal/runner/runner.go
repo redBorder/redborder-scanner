@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"redborder-scanner/internal/discovery"
@@ -50,6 +51,10 @@ type state struct {
 	phase      string
 	discovered int
 	pending    []report.Host
+	// ports probed by the hosts being scanned (progress inside a host:
+	// a full port scan of one host can take minutes)
+	probed       atomic.Int64
+	portsPerHost int
 }
 
 // Run executes j and always sends a finish event (unless the webui is
@@ -91,6 +96,7 @@ func Run(parent context.Context, j *job.Job, client Poster, logger *log.Logger) 
 		return finish(report.StatusFailed, err.Error())
 	}
 	st.total = len(addrs)
+	st.portsPerHost = len(portList)
 	hostname, _ := os.Hostname()
 	if reply, err := client.Post(ctx, "started", report.Started{EngineVersion: version.Version, HostsTotal: len(addrs), Hostname: hostname}); err != nil {
 		return finish(report.StatusFailed, "cannot report to the webui: "+err.Error())
@@ -133,7 +139,10 @@ func Run(parent context.Context, j *job.Job, client Poster, logger *log.Logger) 
 		go func() {
 			defer wg.Done()
 			for hj := range hostWork {
-				h := scanHost(ctx, hj, portList, j.Policy, dialer, fpOpts)
+				var probed atomic.Int64
+				stop := trackProbes(&probed, &st.probed)
+				h := scanHost(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed)
+				stop()
 				st.mu.Lock()
 				st.done++
 				st.pending = append(st.pending, h)
@@ -235,14 +244,56 @@ func scanPorts(p job.Policy) ([]int, error) {
 	}
 }
 
-func scanHost(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *netutil.Dialer, fo fingerprint.Options) report.Host {
+// LargeScanPorts: from this many ports per host (a full port scan) the host
+// gets LargeScanWorkers connections at once; the rate limit of the policy
+// still caps the whole scan.
+const (
+	LargeScanPorts   = 5000
+	LargeScanWorkers = 256
+)
+
+// trackProbes adds the probes of a host to the scan total while it runs and
+// takes them out when the host is done (it is counted as done then).
+func trackProbes(host, total *atomic.Int64) func() {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	var last int64
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				n := host.Load()
+				total.Add(n - last)
+				last = n
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+		total.Add(-last)
+	}
+}
+
+func scanHost(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *netutil.Dialer, fo fingerprint.Options, probed *atomic.Int64) report.Host {
 	h := report.Host{IP: hj.addr.String(), MAC: hj.mac, Hostname: hj.name, TTL: hj.alive.TTL, Reason: hj.alive.Reason,
 		Services: []report.Service{}, Findings: []report.Finding{}}
 	info := &fingerprint.HostInfo{}
 
 	var open []int
 	if len(portList) > 0 {
-		open = portscan.TCP(ctx, hj.addr, portList, p.MaxChecksPerHost, d)
+		workers := p.MaxChecksPerHost
+		if len(portList) >= LargeScanPorts && !p.SafeMode {
+			workers = max(workers, LargeScanWorkers)
+		}
+		open = portscan.TCPAdaptive(ctx, hj.addr, portList, portscan.TCPOptions{
+			Workers: workers, Dialer: d, MaxTimeout: d.Timeout, Seed: hj.alive.OpenPorts, Probed: probed,
+		})
 	}
 	if p.PortScope == job.ScopeNone {
 		open = hj.alive.OpenPorts
@@ -373,7 +424,12 @@ func sendProgress(ctx context.Context, st *state, client Poster, cancel context.
 	st.mu.Lock()
 	pr := report.Progress{Phase: st.phase, HostsDone: st.done, HostsUp: st.up, HostsTotal: st.total}
 	if st.total > 0 {
-		pr.Progress = int(float64(st.done) / float64(st.total) * 99)
+		done := float64(st.done)
+		if st.portsPerHost > 0 {
+			// the hosts in progress count for the share of their ports probed
+			done += float64(st.probed.Load()) / float64(st.portsPerHost)
+		}
+		pr.Progress = min(int(done/float64(st.total)*99), 99)
 	}
 	st.mu.Unlock()
 	reply, err := client.Post(ctx, "progress", pr)

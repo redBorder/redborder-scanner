@@ -8,41 +8,112 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"redborder-scanner/internal/netutil"
 )
 
+// TCPOptions tune a TCP scan of one host.
+type TCPOptions struct {
+	Workers int // concurrent connections for this host
+	Dialer  *netutil.Dialer
+	// Timeout of the first attempts, and the longest one: the policy
+	// connect timeout. Once the host answers, the timeout follows its
+	// round trip time (as nmap does), never under MinTimeout.
+	MaxTimeout time.Duration
+	MinTimeout time.Duration
+	// Ports known to answer (discovery): probed first to measure the RTT.
+	Seed []int
+	// Counts the ports probed (progress of the host), may be nil.
+	Probed *atomic.Int64
+}
+
+// MinTimeout is the shortest connect timeout: far above the RTT of a LAN or
+// of most WANs, and still short enough for hosts behind a firewall that
+// drops (or rate limits its rejects) not to take tens of minutes.
+const MinTimeout = 250 * time.Millisecond
+
+// silentProbes: after this many attempts without a single answer the host
+// filters everything silently; the timeout is lowered to silentTimeout.
+const (
+	silentProbes  = 512
+	silentTimeout = 500 * time.Millisecond
+)
+
 // TCP returns the open ports of ip among ports, using up to workers
-// concurrent connections for this host.
+// concurrent connections for this host and a fixed timeout (the dialer's).
 func TCP(ctx context.Context, ip netip.Addr, ports []int, workers int, d *netutil.Dialer) []int {
-	if workers <= 0 {
-		workers = 64
+	return TCPAdaptive(ctx, ip, ports, TCPOptions{Workers: workers, Dialer: d, MaxTimeout: d.Timeout, MinTimeout: d.Timeout})
+}
+
+// TCPAdaptive returns the open ports of ip among ports. Connect scan: an
+// answer (SYN-ACK, RST, ICMP reject) is a round trip sample; a port that
+// does not answer within the current timeout is filtered.
+func TCPAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions) []int {
+	if o.Workers <= 0 {
+		o.Workers = 64
 	}
+	if o.MaxTimeout <= 0 {
+		o.MaxTimeout = 1500 * time.Millisecond
+	}
+	if o.MinTimeout <= 0 || o.MinTimeout > o.MaxTimeout {
+		o.MinTimeout = min(MinTimeout, o.MaxTimeout)
+	}
+	est := &rttEstimator{min: o.MinTimeout, max: o.MaxTimeout}
 	var (
 		mu   sync.Mutex
 		open []int
+		seen = map[int]bool{}
 		wg   sync.WaitGroup
 	)
+	probe := func(p int) {
+		c, took, err := o.Dialer.DialTimed(ctx, ip, p, est.timeout())
+		if o.Probed != nil {
+			o.Probed.Add(1)
+		}
+		switch {
+		case err == nil:
+			c.Close()
+			est.sample(took)
+			mu.Lock()
+			open = append(open, p)
+			mu.Unlock()
+		case netutil.Answered(err):
+			est.sample(took)
+		case ctx.Err() == nil:
+			est.miss()
+		}
+	}
+
+	// the ports that answered during discovery first: they give the RTT
+	// before the bulk of the scan starts
+	inList := map[int]bool{}
+	for _, p := range ports {
+		inList[p] = true
+	}
+	for _, p := range o.Seed {
+		if inList[p] && !seen[p] && ctx.Err() == nil {
+			seen[p] = true
+			probe(p)
+		}
+	}
+
 	work := make(chan int)
-	for i := 0; i < workers; i++ {
+	for i := 0; i < o.Workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for p := range work {
-				c, err := d.Dial(ctx, ip, p)
-				if err != nil {
-					continue
-				}
-				c.Close()
-				mu.Lock()
-				open = append(open, p)
-				mu.Unlock()
+				probe(p)
 			}
 		}()
 	}
 feed:
 	for _, p := range ports {
+		if seen[p] {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			break feed
@@ -53,6 +124,53 @@ feed:
 	wg.Wait()
 	sort.Ints(open)
 	return open
+}
+
+// rttEstimator keeps the smoothed round trip time of a host (RFC 6298) and
+// derives the connect timeout from it.
+type rttEstimator struct {
+	mu           sync.Mutex
+	srtt, rttvar time.Duration
+	samples      int
+	misses       int
+	min, max     time.Duration
+}
+
+func (e *rttEstimator) sample(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.samples == 0 {
+		e.srtt, e.rttvar = d, d/2
+	} else {
+		delta := e.srtt - d
+		if delta < 0 {
+			delta = -delta
+		}
+		e.rttvar = (3*e.rttvar + delta) / 4
+		e.srtt = (7*e.srtt + d) / 8
+	}
+	e.samples++
+}
+
+func (e *rttEstimator) miss() {
+	e.mu.Lock()
+	e.misses++
+	e.mu.Unlock()
+}
+
+func (e *rttEstimator) timeout() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	t := e.max
+	switch {
+	case e.samples > 0:
+		// twice the classic srtt + 4*rttvar: a connect also waits for the
+		// SYN backlog of busy hosts
+		t = 2 * (e.srtt + 4*e.rttvar)
+	case e.misses >= silentProbes:
+		t = silentTimeout
+	}
+	return max(e.min, min(t, e.max))
 }
 
 // UDPProbe is a request that makes a UDP service answer.

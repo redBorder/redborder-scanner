@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -130,6 +131,56 @@ func unitActive(id int64) bool {
 	return state == "active" || state == "activating" || state == "deactivating"
 }
 
+// sweepRuns removes the directories of runs that died without cleaning up
+// (killed, the host restarted...): their job holds a token. Only those
+// not touched for a while, so that a run being started is never removed.
+func sweepRuns(except int64) {
+	entries, err := os.ReadDir(filepath.Join(stateDir, "runs"))
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		id, err := strconv.ParseInt(e.Name(), 10, 64)
+		if err != nil || id == except || !e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < 10*time.Minute {
+			continue
+		}
+		if pid := readPid(runDir(id)); (pid > 0 && alive(pid)) || unitActive(id) {
+			continue
+		}
+		_ = os.RemoveAll(runDir(id))
+	}
+}
+
+// handOver gives the run directory, the job and the log to the user the unit
+// runs as, when the caller is root and the unit another user (the satellite
+// of the proxies runs as root, the unit as redborder-satellite).
+func handOver(unit, dir, jobPath, logPath string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	out, err := exec.Command("systemctl", "show", "-p", "User", "--value", unit).Output()
+	name := strings.TrimSpace(string(out))
+	if err != nil || name == "" || name == "root" {
+		return nil
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return fmt.Errorf("unit user %s: %w", name, err)
+	}
+	uid, _ := strconv.Atoi(u.Uid)
+	gid, _ := strconv.Atoi(u.Gid)
+	for _, path := range []string{dir, jobPath, logPath} {
+		if err := os.Chown(path, uid, gid); err != nil {
+			return fmt.Errorf("cannot give %s to %s: %w", path, name, err)
+		}
+	}
+	return nil
+}
+
 // cmdStart validates the job, stores it (0600: it holds the run token) and
 // runs it in the background: as a systemd unit, or re-executing itself
 // detached with "run" when that is not possible.
@@ -143,6 +194,7 @@ func cmdStart(_ []string) error {
 		return err
 	}
 	dir := runDir(j.RunID)
+	sweepRuns(j.RunID)
 	if pid := readPid(dir); (pid > 0 && alive(pid)) || unitActive(j.RunID) {
 		printJSON(map[string]any{"ok": true, "started": false, "already_running": true, "pid": pid, "run_id": j.RunID})
 		return nil
@@ -164,6 +216,9 @@ func cmdStart(_ []string) error {
 	}
 	defer logFile.Close()
 	if useSystemd() {
+		if err := handOver(unitName(j.RunID), dir, jobPath, logPath); err != nil {
+			fmt.Fprintf(logFile, "rb-scanner: %v\n", err)
+		}
 		out, err := systemctl("--no-block", "start", unitName(j.RunID))
 		if err == nil {
 			printJSON(map[string]any{"ok": true, "started": true, "unit": unitName(j.RunID), "run_id": j.RunID,
@@ -227,9 +282,12 @@ func cmdRun(args []string) error {
 	logger.Printf("starting %s (engine %s)", runner.Describe(j), version.Version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
 	client := report.NewClient(j.CallbackURL, j.Token, j.InsecureTLS)
 	f := runner.Run(ctx, j, client, logger)
+	// done: a late stop request (a second cancel) must not interrupt the
+	// clean up of the job, the pidfile and the run directory
+	stop()
+	signal.Ignore(syscall.SIGTERM, syscall.SIGINT)
 	logger.Printf("finished: status=%s hosts_up=%d/%d in %ds %s", f.Status, f.HostsUp, f.HostsTotal, f.DurationS, f.Error)
 	if *jobPath != "-" {
 		// the job holds the token: do not leave it behind

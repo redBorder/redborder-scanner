@@ -75,6 +75,27 @@ func (d *Dialer) Dial(ctx context.Context, ip netip.Addr, port int) (net.Conn, e
 	return nd.DialContext(ctx, "tcp", Addr(ip, port))
 }
 
+// DialTimed connects to ip:port over TCP with its own timeout and returns
+// how long the connection attempt took on the wire (without the wait for
+// the limiter): a round trip when the port answered (open or RST).
+func (d *Dialer) DialTimed(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error) {
+	if err := d.Limiter.Wait(ctx); err != nil {
+		return nil, 0, err
+	}
+	nd := net.Dialer{Timeout: timeout}
+	start := time.Now()
+	c, err := nd.DialContext(ctx, "tcp", Addr(ip, port))
+	return c, time.Since(start), err
+}
+
+// Answered tells whether a failed dial got an answer from the network (a
+// RST, or an ICMP unreachable/prohibited of a firewall that rejects): it
+// measured a round trip, unlike a timeout.
+func Answered(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EACCES)
+}
+
 // DialUDP opens a connected UDP socket to ip:port.
 func (d *Dialer) DialUDP(ctx context.Context, ip netip.Addr, port int) (net.Conn, error) {
 	if err := d.Limiter.Wait(ctx); err != nil {
