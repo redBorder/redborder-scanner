@@ -1,0 +1,106 @@
+package report
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Client posts the run events to the webui:
+//
+//	POST {callback}/started   Started
+//	POST {callback}/progress  Progress
+//	POST {callback}/hosts     HostsBatch
+//	POST {callback}/finish    Finish
+//
+// Every request carries "Authorization: Bearer <run token>". The webui
+// answers {"cancel": true} when the user asked to stop the run.
+type Client struct {
+	base  string
+	token string
+	http  *http.Client
+	// Retries for transient errors (network, 5xx).
+	Retries int
+}
+
+// Reply is the webui answer to any event.
+type Reply struct {
+	Cancel bool   `json:"cancel"`
+	Error  string `json:"error"`
+}
+
+// NewClient builds a client for one run.
+func NewClient(callbackURL, token string, insecureTLS bool) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecureTLS} //nolint:gosec // cluster-internal self-signed certificate, opt-in per job
+	return &Client{
+		base:    strings.TrimRight(callbackURL, "/"),
+		token:   token,
+		http:    &http.Client{Transport: tr, Timeout: 60 * time.Second},
+		Retries: 4,
+	}
+}
+
+// Post sends one event. Permanent errors (4xx) are not retried.
+func (c *Client) Post(ctx context.Context, event string, body any) (*Reply, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	backoff := 2 * time.Second
+	for attempt := 0; attempt <= c.Retries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+		}
+		reply, retry, err := c.post(ctx, event, payload)
+		if err == nil {
+			return reply, nil
+		}
+		lastErr = err
+		if !retry {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) post(ctx context.Context, event string, payload []byte) (*Reply, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/"+event, bytes.NewReader(payload))
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return nil, true, fmt.Errorf("%s: webui answered %d", event, resp.StatusCode)
+	}
+	if resp.StatusCode >= 300 {
+		return nil, false, fmt.Errorf("%s: webui answered %d: %s", event, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var r Reply
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &r); err != nil {
+			return nil, false, fmt.Errorf("%s: invalid webui reply: %w", event, err)
+		}
+	}
+	return &r, false, nil
+}
