@@ -132,6 +132,7 @@ func Run(parent context.Context, j *job.Job, client Poster, logger *log.Logger) 
 		}
 	}()
 
+	local := localAddrs()
 	hostWork := make(chan hostJob)
 	var wg sync.WaitGroup
 	for i := 0; i < j.Policy.MaxHosts; i++ {
@@ -139,10 +140,16 @@ func Run(parent context.Context, j *job.Job, client Poster, logger *log.Logger) 
 		go func() {
 			defer wg.Done()
 			for hj := range hostWork {
-				var probed atomic.Int64
-				stop := trackProbes(&probed, &st.probed)
-				h := scanHost(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed)
-				stop()
+				var h report.Host
+				if local[hj.addr] {
+					h = scannerItself(hj)
+					logger.Printf("%s is the scanner itself: discovered, not assessed", hj.addr)
+				} else {
+					var probed atomic.Int64
+					stop := trackProbes(&probed, &st.probed)
+					h = scanHost(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed)
+					stop()
+				}
 				st.mu.Lock()
 				st.done++
 				st.pending = append(st.pending, h)
@@ -242,6 +249,16 @@ func scanPorts(p job.Policy) ([]int, error) {
 	default:
 		return ports.CommonSorted(), nil
 	}
+}
+
+// localAddrs: the addresses of this machine (a variable for the tests).
+var localAddrs = netutil.LocalAddrs
+
+// scannerItself reports the machine the scanner runs on without scanning
+// it: from inside, its traffic does not cross its own firewall.
+func scannerItself(hj hostJob) report.Host {
+	return report.Host{IP: hj.addr.String(), MAC: hj.mac, Hostname: hj.name, TTL: hj.alive.TTL, Reason: hj.alive.Reason,
+		ScannerItself: true, Services: []report.Service{}, Findings: []report.Finding{}}
 }
 
 // LargeScanPorts: from this many ports per host (a full port scan) the host

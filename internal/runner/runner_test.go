@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"net/netip"
 	"redborder-scanner/internal/job"
+	"redborder-scanner/internal/netutil"
 	"redborder-scanner/internal/report"
 )
 
@@ -102,5 +104,22 @@ func TestRunFailsOnBadPorts(t *testing.T) {
 	fin := Run(context.Background(), j, f, log.New(io.Discard, "", 0))
 	if fin.Status != report.StatusFailed {
 		t.Fatalf("%+v", fin)
+	}
+}
+
+// The machine the scanner runs on is discovered but not assessed: from
+// inside, its own firewall is not in the path.
+func TestScannerItselfNotAssessed(t *testing.T) {
+	ssh := listen(t, "SSH-1.99-OpenSSH_3.9p1\r\n")
+	localAddrs = func() map[netip.Addr]bool { return map[netip.Addr]bool{netip.MustParseAddr("127.0.0.1"): true} }
+	t.Cleanup(func() { localAddrs = netutil.LocalAddrs })
+
+	f := &fakePoster{}
+	fin := Run(context.Background(), testJob(strconv.Itoa(ssh)), f, log.New(io.Discard, "", 0))
+	if fin.Status != report.StatusCompleted || fin.HostsUp != 1 {
+		t.Fatalf("finish %+v", fin)
+	}
+	if len(f.hosts) != 1 || !f.hosts[0].ScannerItself || len(f.hosts[0].Services) != 0 || len(f.hosts[0].Findings) != 0 {
+		t.Fatalf("hosts %+v", f.hosts)
 	}
 }

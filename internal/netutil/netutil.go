@@ -110,3 +110,19 @@ func (d *Dialer) DialUDP(ctx context.Context, ip netip.Addr, port int) (net.Conn
 func IsRefused(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED)
 }
+
+// LocalAddrs returns the (non loopback) addresses of the interfaces of this
+// machine. Loopback targets are refused by the webui already.
+func LocalAddrs() map[netip.Addr]bool {
+	out := map[netip.Addr]bool{}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return out
+	}
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil && !p.Addr().IsLoopback() {
+			out[p.Addr().Unmap()] = true
+		}
+	}
+	return out
+}

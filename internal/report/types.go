@@ -14,17 +14,21 @@ const (
 
 // Host is everything found about one live host.
 type Host struct {
-	IP           string    `json:"ip"`
-	MAC          string    `json:"mac,omitempty"`
-	Hostname     string    `json:"hostname,omitempty"`
-	OS           string    `json:"os,omitempty"`
-	OSFamily     string    `json:"os_family,omitempty"`
-	OSConfidence int       `json:"os_confidence,omitempty"` // 0-100
-	TTL          int       `json:"ttl,omitempty"`
-	DeviceType   string    `json:"device_type,omitempty"` // server, workstation, network, printer, ot, ...
-	Reason       string    `json:"reason,omitempty"`      // how it was found alive
-	Services     []Service `json:"services"`
-	Findings     []Finding `json:"findings"`
+	IP           string `json:"ip"`
+	MAC          string `json:"mac,omitempty"`
+	Hostname     string `json:"hostname,omitempty"`
+	OS           string `json:"os,omitempty"`
+	OSFamily     string `json:"os_family,omitempty"`
+	OSConfidence int    `json:"os_confidence,omitempty"` // 0-100
+	TTL          int    `json:"ttl,omitempty"`
+	DeviceType   string `json:"device_type,omitempty"` // server, workstation, network, printer, ot, ...
+	Reason       string `json:"reason,omitempty"`      // how it was found alive
+	// The machine the scanner runs on: only discovered, never assessed (as
+	// Nessus does). Its own traffic does not cross its firewall, so every
+	// listening port would look exposed.
+	ScannerItself bool      `json:"scanner_itself,omitempty"`
+	Services      []Service `json:"services"`
+	Findings      []Finding `json:"findings"`
 }
 
 // Service is one open port and what runs behind it.
