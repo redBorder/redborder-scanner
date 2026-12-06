@@ -1,0 +1,110 @@
+# redborder-scanner
+
+`rb-scanner` is the network vulnerability scanning engine of redBorder. It
+replaces the nmap based `rb-scanner-request` poller of the old scanner module.
+
+It is a single static Go binary (standard library only) with no daemon: the
+redBorder web interface starts every scan and the engine reports the results
+back to it over HTTPS.
+
+```
+ webui (manager) ── scheduler / "Launch" ──┐
+     ▲                                     │ job (JSON on stdin)
+     │ started/progress/hosts/finish       ├─ manager:  rb-scanner start           (local)
+     │ (Bearer run token)                  └─ proxy:    redborder-hub ─► redborder-satellite
+     │                                                  custom command "scanner_start"
+     └──────────────────────────── rb-scanner run (detached) ─────┘
+```
+
+* **Discovery**: ICMP echo (raw socket, or unprivileged ping socket) and TCP
+  connect to common ports; MAC address from the ARP table, reverse DNS.
+* **Ports**: TCP connect scan (curated ~300 common ports incl. OT, 1-1024, all,
+  or a custom list) and UDP probes (DNS, NTP, SNMP, SSDP, mDNS, memcached,
+  BACnet).
+* **Services**: banners and protocol handshakes (SSH, TLS, HTTP(S), SMB/NTLM,
+  FTP, SMTP/POP/IMAP, MySQL, Redis, memcached, VNC, RDP, Docker, Elasticsearch,
+  SNMP, Modbus...), product and version as CPE 2.3.
+* **OS guess**: NTLM Windows build, SNMP sysDescr, banners, open port profile
+  and TTL, with a confidence.
+* **Checks**: weaknesses that are not a CVE of a product version (`rb-scanner checks`
+  lists them): TLS 1.0/1.1, SWEET32, RC4, certificates, SSH weak algorithms,
+  SMBv1 and signing, telnet/r-services/cleartext FTP, Redis/Elasticsearch/
+  Docker/memcached/VNC without authentication, default SNMP communities, open
+  resolvers, exposed OT protocols...
+
+The engine does **not** know about CVEs: it reports CPEs and the webui matches
+them against the NVD (and CISA KEV, FIRST EPSS) kept in PostgreSQL, so updating
+the vulnerability feeds re-evaluates the hosts without scanning again.
+
+## Commands
+
+```
+rb-scanner start                 # read a job (JSON) on stdin, run it detached, print {"ok":true,...}
+rb-scanner run -job FILE         # run a job in the foreground (used by start)
+rb-scanner cancel -run-id N      # stop a running job (SIGTERM, then SIGKILL)
+rb-scanner status                # running jobs
+rb-scanner checks                # catalog of checks (JSON)
+rb-scanner version
+```
+
+Jobs are stored in `/var/lib/rb-scanner/runs/<id>/` (0600, removed when the
+run ends) and logged in `/var/log/rb-scanner/run-<id>.log`
+(`RB_SCANNER_STATE_DIR` and `RB_SCANNER_LOG_DIR` override them).
+
+## Job (version 1)
+
+```json
+{
+  "version": 1,
+  "run_id": 42,
+  "token": "random string, at least 32 characters",
+  "callback_url": "https://webui.service.redborder.cluster/api/v1/scanner/runs/42",
+  "insecure_tls": true,
+  "targets": ["192.168.1.0/24", "10.0.0.1-50", "server.local"],
+  "exclusions": ["192.168.1.1"],
+  "policy": {
+    "ping_icmp": true, "ping_tcp": true, "assume_up": false,
+    "port_scope": "common", "ports": "", "udp": true,
+    "service_detection": true, "active_checks": false, "snmp_communities": [],
+    "safe_mode": false, "max_hosts": 32, "max_checks_per_host": 64, "rate": 1000,
+    "connect_timeout_ms": 1500, "read_timeout_ms": 3000
+  }
+}
+```
+
+* `port_scope`: `none` (discovery only), `common`, `well_known` (1-1024 +
+  common), `all` or `custom` (`ports`, e.g. `22,80,8000-8100`).
+* `active_checks` enables the intrusive checks (anonymous FTP login, default
+  SNMP communities). `safe_mode` disables them, lowers rate and parallelism and
+  only reads banners on OT ports.
+* Targets: addresses, CIDR (/16 or smaller for IPv4, /112 for IPv6), ranges and
+  names, up to 65536 addresses.
+
+## Callbacks
+
+`POST {callback_url}/{event}` with `Authorization: Bearer <token>` and a JSON
+body; the webui answers `{"cancel": true|false}` and the engine stops when it
+is asked to. Network errors, 5xx and 429 are retried with backoff.
+
+| event      | body                                                                  |
+|------------|-----------------------------------------------------------------------|
+| `started`  | `engine_version`, `scanner_hostname`, `hosts_total`                   |
+| `progress` | `phase`, `progress` (0-100), `hosts_total`, `hosts_done`, `hosts_up`  |
+| `hosts`    | `hosts`: up to 25 hosts with `services` (port, protocol, name, product, version, `cpe`, banner, tls, extra) and `findings` (check_id, title, severity 0-4, cvss, port, protocol, family, description, solution, evidence, references, cves) |
+| `finish`   | `status` (`completed`, `failed`, `canceled`), `error`, `hosts_total`, `hosts_up`, `duration_seconds` |
+
+Severities: 0 info, 1 low, 2 medium, 3 high, 4 critical (CVSS bands).
+
+## Running it on a proxy
+
+The satellite needs the custom commands of `cookbook-rb-hub-satellite`
+(`scanner_start` with the job as `stdin_param`, `scanner_cancel`,
+`scanner_status`).
+
+## Build
+
+```
+make            # bin/rb-scanner
+make test vet
+make rpm        # mock build of redborder-scanner
+```
