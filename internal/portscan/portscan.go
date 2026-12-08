@@ -5,6 +5,7 @@ package portscan
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sort"
 	"sync"
@@ -68,21 +69,10 @@ func TCPAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions) 
 		wg   sync.WaitGroup
 	)
 	probe := func(p int) {
-		c, took, err := o.Dialer.DialTimed(ctx, ip, p, est.timeout())
-		if o.Probed != nil {
-			o.Probed.Add(1)
-		}
-		switch {
-		case err == nil:
-			c.Close()
-			est.sample(took)
+		if probePort(ctx, ip, p, o.Dialer.DialTimed, est, o.Probed, resourceRetryDelay) {
 			mu.Lock()
 			open = append(open, p)
 			mu.Unlock()
-		case netutil.Answered(err):
-			est.sample(took)
-		case ctx.Err() == nil:
-			est.miss()
 		}
 	}
 
@@ -114,6 +104,7 @@ feed:
 		if seen[p] {
 			continue
 		}
+		seen[p] = true
 		select {
 		case <-ctx.Done():
 			break feed
@@ -124,6 +115,40 @@ feed:
 	wg.Wait()
 	sort.Ints(open)
 	return open
+}
+
+type dialTimedFunc func(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error)
+
+const resourceRetryDelay = 20 * time.Millisecond
+
+func probePort(ctx context.Context, ip netip.Addr, p int, dial dialTimedFunc, est *rttEstimator, probed *atomic.Int64, retryDelay time.Duration) bool {
+	if probed != nil {
+		defer probed.Add(1)
+	}
+	c, took, err := dial(ctx, ip, p, est.timeout())
+	if err != nil && netutil.IsResourceExhausted(err) {
+		t := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+		c, took, err = dial(ctx, ip, p, est.timeout())
+	}
+	switch {
+	case err == nil:
+		c.Close()
+		est.sample(took)
+		return true
+	case netutil.Answered(err):
+		est.sample(took)
+	case netutil.IsResourceExhausted(err):
+		// Local FD / ephemeral port exhaustion: do not count as a filtered miss.
+	case ctx.Err() == nil:
+		est.miss()
+	}
+	return false
 }
 
 // rttEstimator keeps the smoothed round trip time of a host (RFC 6298) and
@@ -214,12 +239,19 @@ func UDP(ctx context.Context, ip netip.Addr, probes []UDPProbe, timeout time.Dur
 
 // Exchange sends one datagram and returns the first answer (nil on timeout).
 func Exchange(ctx context.Context, ip netip.Addr, port int, payload []byte, timeout time.Duration, d *netutil.Dialer) []byte {
+	if ctx.Err() != nil {
+		return nil
+	}
 	c, err := d.DialUDP(ctx, ip, port)
 	if err != nil {
 		return nil
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.SetDeadline(time.Now())
+	})
+	defer stop()
 	if _, err := c.Write(payload); err != nil {
 		return nil
 	}

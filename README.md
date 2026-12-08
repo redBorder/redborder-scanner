@@ -3,9 +3,8 @@
 `rb-scanner` is the network vulnerability scanning engine of redBorder. It
 replaces the nmap based `rb-scanner-request` poller of the old scanner module.
 
-It is a single static Go binary (standard library only) with no daemon: the
-redBorder web interface starts every scan and the engine reports the results
-back to it over HTTPS.
+It is a single static Go binary with no daemon: the redBorder web interface
+starts every scan and the engine reports the results back to it over HTTPS.
 
 ```
  webui (manager) ── scheduler / "Launch" ──┐
@@ -16,21 +15,26 @@ back to it over HTTPS.
      └──────────────────────────── rb-scanner run (detached) ─────┘
 ```
 
-* **Discovery**: ICMP echo (raw socket, or unprivileged ping socket) and TCP
-  connect to common ports; MAC address from the ARP table, reverse DNS.
-* **Ports**: TCP connect scan (curated ~300 common ports incl. OT, 1-1024, all,
+* **Discovery**: ICMPv4/ICMPv6 echo (raw socket, or unprivileged ping socket)
+  and TCP connect to common ports; MAC address from ARP/NDP neighbour tables,
+  reverse DNS.
+* **Ports**: TCP connect scan (curated ~212 common ports incl. OT, 1-1024, all,
   or a custom list) and UDP probes (DNS, NTP, SNMP, SSDP, mDNS, memcached,
   BACnet).
-* **Services**: banners and protocol handshakes (SSH, TLS, HTTP(S), SMB/NTLM,
-  FTP, SMTP/POP/IMAP, MySQL, Redis, memcached, VNC, RDP, Docker, Elasticsearch,
-  SNMP, Modbus...), product and version as CPE 2.3.
+* **Services**: banners and protocol handshakes (SSH, TLS and STARTTLS on
+  SMTP/IMAP/POP3/FTP/PostgreSQL, HTTP(S), SMB/NTLM, FTP, SMTP/POP/IMAP,
+  MySQL, PostgreSQL, Redis, memcached, MongoDB, VNC, RDP, Docker,
+  Elasticsearch, etcd, Kubelet, SNMP, mDNS, Modbus...), product and version as
+  CPE 2.3.
 * **OS guess**: NTLM Windows build, SNMP sysDescr, banners, open port profile
   and TTL, with a confidence.
 * **Checks**: weaknesses that are not a CVE of a product version (`rb-scanner checks`
-  lists them): TLS 1.0/1.1, SWEET32, RC4, certificates, SSH weak algorithms,
-  SMBv1 and signing, telnet/r-services/cleartext FTP, Redis/Elasticsearch/
-  Docker/memcached/VNC without authentication, default SNMP communities, open
-  resolvers, exposed OT protocols...
+  lists them): TLS 1.0/1.1, SWEET32, RC4, weak keys, SHA-1/MD5 signatures,
+  expired/expiring/not-yet-valid/self-signed certificates, SSH weak algorithms
+  and Terrapin (CVE-2023-48795), SMBv1 and signing, telnet/r-services/cleartext
+  FTP, Redis/Elasticsearch/Docker/memcached/MongoDB/VNC/Kubelet/etcd without
+  authentication, default SNMP communities, open resolvers, exposed OT
+  protocols...
 
 The engine does **not** know about CVEs: it reports CPEs and the webui matches
 them against the NVD (and CISA KEV, FIRST EPSS) kept in PostgreSQL, so updating
@@ -39,17 +43,29 @@ the vulnerability feeds re-evaluates the hosts without scanning again.
 ## Commands
 
 ```
-rb-scanner start                 # read a job (JSON) on stdin, run it detached, print {"ok":true,...}
-rb-scanner run -job FILE         # run a job in the foreground (used by start)
-rb-scanner cancel -run-id N      # stop a running job (SIGTERM, then SIGKILL)
-rb-scanner status                # running jobs
-rb-scanner checks                # catalog of checks (JSON)
+rb-scanner start                          # read a job (JSON) on stdin, run it detached, print {"ok":true,...}
+rb-scanner run -job FILE [-rules-dir DIR] # run a job in the foreground (used by start)
+rb-scanner cancel -run-id N               # stop a running job (SIGTERM, then SIGKILL)
+rb-scanner status                         # running jobs
+rb-scanner checks [-rules-dir DIR]        # catalog of checks (JSON, including rules.d overrides)
+rb-scanner validate-rules [-rules-dir DIR]# validate rules.d YAML files on disk
 rb-scanner version
 ```
 
 Jobs are stored in `/var/lib/rb-scanner/runs/<id>/` (0600, removed when the
-run ends) and logged in `/var/log/rb-scanner/run-<id>.log`
-(`RB_SCANNER_STATE_DIR` and `RB_SCANNER_LOG_DIR` override them).
+run ends) and logged in `/var/log/rb-scanner/run-<id>.log` (pruned after 30
+days). Rules are **not embedded** in the binary: all port lists, checks,
+banner/CPE rules, OS mappings, crypto policies, and declarative probes are
+loaded at runtime from `/etc/rb-scanner/rules.d/*.yaml` (and `*.yml`) in
+lexical order. The RPM installs the base `00-*.yaml` files from `rules/` as
+`%config(noreplace)` so Chef cookbooks can adapt them directly or extend them
+by dropping additional `10-*.yaml` / `99-*.yaml` files without recompiling.
+
+Environment variables `RB_SCANNER_STATE_DIR`, `RB_SCANNER_LOG_DIR`, and
+`RB_SCANNER_RULES_DIR` override the default directories. Because the systemd
+template unit fixes those paths, overriding any of `RB_SCANNER_STATE_DIR`,
+`RB_SCANNER_LOG_DIR`, or `RB_SCANNER_RULES_DIR` disables systemd unit mode and
+runs jobs as detached child processes instead.
 
 ## Job (version 1)
 
@@ -67,13 +83,18 @@ run ends) and logged in `/var/log/rb-scanner/run-<id>.log`
     "port_scope": "common", "ports": "", "udp": true,
     "service_detection": true, "active_checks": false, "snmp_communities": [],
     "safe_mode": false, "max_hosts": 32, "max_checks_per_host": 64, "rate": 1000,
-    "connect_timeout_ms": 1500, "read_timeout_ms": 3000
+    "connect_timeout_ms": 1500, "read_timeout_ms": 3000,
+    "host_timeout_s": 300, "max_duration_s": 0
   }
 }
 ```
 
 * `port_scope`: `none` (discovery only), `common`, `well_known` (1-1024 +
   common), `all` or `custom` (`ports`, e.g. `22,80,8000-8100`).
+* `host_timeout_s`: per-host assessment timeout in seconds (optional, default
+  300, max 3600).
+* `max_duration_s`: overall scan timeout in seconds (optional, default 0 for
+  unlimited, max 86400).
 * `active_checks` enables the intrusive checks (anonymous FTP login, default
   SNMP communities). `safe_mode` disables them, lowers rate and parallelism and
   only reads banners on OT ports.
@@ -104,7 +125,7 @@ The satellite needs the custom commands of `cookbook-rb-hub-satellite`
 ## Build
 
 ```
-make            # bin/rb-scanner
-make test vet
-make rpm        # mock build of redborder-scanner
+make              # bin/rb-scanner
+make test test-race vet lint
+make rpm          # mock build of redborder-scanner
 ```

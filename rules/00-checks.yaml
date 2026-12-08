@@ -1,0 +1,329 @@
+checks:
+  - id: RBS-1001
+    title: "Unencrypted Telnet server"
+    family: "Cleartext protocols"
+    severity: medium
+    cvss: 6.5
+    description: "The host runs a Telnet server. Telnet sends logins, passwords and commands in cleartext, so anyone able to observe the traffic can steal credentials or hijack the session."
+    solution: "Disable Telnet and use SSH instead. If Telnet is required, restrict it to a management network."
+
+  - id: RBS-1002
+    title: "Anonymous FTP login allowed"
+    family: "Unauthenticated services"
+    severity: medium
+    cvss: 5.3
+    intrusive: true
+    description: "The FTP server accepts the 'anonymous' user. Anyone can list and download, and possibly upload, files."
+    solution: "Disable anonymous access unless the server is meant to publish public files, and in that case make sure no sensitive data is reachable and uploads are not allowed."
+
+  - id: RBS-1003
+    title: "FTP supports cleartext authentication"
+    family: "Cleartext protocols"
+    severity: low
+    cvss: 2.6
+    description: "The FTP server does not offer AUTH TLS (FTPS), so user names and passwords travel in cleartext."
+    solution: "Enable FTPS (AUTH TLS) and require it, or replace FTP with SFTP."
+
+  - id: RBS-1004
+    title: "SMB version 1 enabled"
+    family: "Windows"
+    severity: medium
+    cvss: 5.9
+    description: "The host accepts the SMBv1 dialect (NT LM 0.12). SMBv1 is obsolete and was the vector of wormable attacks such as WannaCry and NotPetya (MS17-010)."
+    solution: "Disable SMBv1 on the server (e.g. Set-SmbServerConfiguration -EnableSMB1Protocol $false) and on Samba set 'server min protocol = SMB2'."
+    references:
+      - "https://learn.microsoft.com/windows-server/storage/file-server/troubleshoot/detect-enable-and-disable-smbv1-v2-v3"
+
+  - id: RBS-1005
+    title: "SMB signing not required"
+    family: "Windows"
+    severity: medium
+    cvss: 5.3
+    description: "The SMB server does not require message signing, which allows man-in-the-middle and NTLM relay attacks against it."
+    solution: "Enforce SMB signing ('Microsoft network server: Digitally sign communications (always)' policy, or 'server signing = mandatory' on Samba)."
+
+  - id: RBS-1006
+    title: "Insecure r-services (rexec/rlogin/rsh) enabled"
+    family: "Cleartext protocols"
+    severity: high
+    cvss: 7.5
+    description: "The host listens on rexec/rlogin/rsh. These services authenticate in cleartext or by trusting the client address and are trivially abused."
+    solution: "Disable the r-services and use SSH."
+
+  - id: RBS-1101
+    title: "TLS 1.0 protocol enabled"
+    family: "SSL/TLS"
+    severity: medium
+    cvss: 6.5
+    description: "The service accepts TLS 1.0, a deprecated protocol (RFC 8996) with known cryptographic weaknesses."
+    solution: "Disable TLS 1.0 and TLS 1.1; allow only TLS 1.2 and TLS 1.3."
+    references:
+      - "https://datatracker.ietf.org/doc/html/rfc8996"
+
+  - id: RBS-1102
+    title: "TLS 1.1 protocol enabled"
+    family: "SSL/TLS"
+    severity: medium
+    cvss: 6.5
+    description: "The service accepts TLS 1.1, a deprecated protocol (RFC 8996)."
+    solution: "Disable TLS 1.1; allow only TLS 1.2 and TLS 1.3."
+    references:
+      - "https://datatracker.ietf.org/doc/html/rfc8996"
+
+  - id: RBS-1103
+    title: "64-bit block cipher suites supported (SWEET32)"
+    family: "SSL/TLS"
+    severity: high
+    cvss: 7.5
+    description: "The service negotiates 3DES cipher suites. 64-bit block ciphers are vulnerable to the SWEET32 birthday attack on long-lived connections."
+    solution: "Disable 3DES/DES cipher suites."
+    cves:
+      - "CVE-2016-2183"
+
+  - id: RBS-1104
+    title: "RC4 cipher suites supported"
+    family: "SSL/TLS"
+    severity: medium
+    cvss: 5.9
+    description: "The service negotiates RC4 cipher suites, which have practical plaintext recovery attacks (RFC 7465 forbids them)."
+    solution: "Disable every RC4 cipher suite."
+    cves:
+      - "CVE-2013-2566"
+      - "CVE-2015-2808"
+
+  - id: RBS-1105
+    title: "SSL/TLS certificate expired"
+    family: "SSL/TLS"
+    severity: medium
+    cvss: 5.3
+    description: "The certificate presented by the service is expired. Clients either fail or are trained to accept certificate warnings."
+    solution: "Renew the certificate."
+
+  - id: RBS-1106
+    title: "SSL/TLS certificate cannot be trusted (self-signed)"
+    family: "SSL/TLS"
+    severity: medium
+    cvss: 6.5
+    description: "The certificate is self-signed, so clients cannot authenticate the server and a man-in-the-middle can impersonate it."
+    solution: "Use a certificate issued by a trusted (public or internal) certificate authority."
+
+  - id: RBS-1107
+    title: "SSL/TLS certificate expires soon"
+    family: "SSL/TLS"
+    severity: info
+    description: "The certificate expires within 30 days."
+    solution: "Plan the certificate renewal."
+
+  - id: RBS-1108
+    title: "SSL/TLS certificate with a weak key"
+    family: "SSL/TLS"
+    severity: low
+    cvss: 3.7
+    description: "The certificate uses an RSA key shorter than 2048 bits."
+    solution: "Reissue the certificate with an RSA key of at least 2048 bits or an ECDSA key."
+
+  - id: RBS-1109
+    title: "SSL/TLS certificate signed with SHA-1"
+    family: "SSL/TLS"
+    severity: low
+    cvss: 3.7
+    description: "The certificate is signed with SHA-1, which is no longer collision resistant."
+    solution: "Reissue the certificate signed with SHA-256 or better."
+
+  - id: RBS-1110
+    title: "SSL/TLS certificate signed with MD5"
+    family: "SSL/TLS"
+    severity: medium
+    cvss: 5.9
+    description: "The certificate is signed with MD5, a cryptographically broken hash algorithm vulnerable to practical collision attacks."
+    solution: "Reissue the certificate signed with SHA-256 or better."
+
+  - id: RBS-1111
+    title: "SSL/TLS certificate not yet valid"
+    family: "SSL/TLS"
+    severity: low
+    cvss: 3.7
+    description: "The certificate presented by the service has a NotBefore date in the future, so clients reject it as not yet valid."
+    solution: "Check the server system clock and replace or reissue the certificate with a valid validity period."
+
+  - id: RBS-1201
+    title: "SSH weak key exchange algorithms enabled"
+    family: "SSH"
+    severity: medium
+    cvss: 5.3
+    description: "The SSH server offers key exchange algorithms considered weak (SHA-1 or 1024-bit Diffie-Hellman groups, RFC 9142)."
+    solution: "Remove the listed algorithms from the server KexAlgorithms setting."
+    references:
+      - "https://datatracker.ietf.org/doc/html/rfc9142"
+
+  - id: RBS-1202
+    title: "SSH server CBC mode ciphers enabled"
+    family: "SSH"
+    severity: low
+    cvss: 2.6
+    description: "The SSH server offers CBC mode ciphers, which allow plaintext recovery under some conditions."
+    solution: "Disable CBC ciphers and use CTR or GCM modes (or chacha20-poly1305)."
+    cves:
+      - "CVE-2008-5161"
+
+  - id: RBS-1203
+    title: "SSH weak MAC algorithms enabled"
+    family: "SSH"
+    severity: low
+    cvss: 2.6
+    description: "The SSH server offers MD5 or 96-bit MAC algorithms."
+    solution: "Disable MD5 and 96-bit MAC algorithms."
+
+  - id: RBS-1204
+    title: "SSH protocol version 1 supported"
+    family: "SSH"
+    severity: medium
+    cvss: 5.3
+    description: "The SSH server still accepts protocol version 1, which has serious cryptographic flaws."
+    solution: "Disable SSH protocol version 1."
+
+  - id: RBS-1205
+    title: "SSH weak or broken ciphers enabled"
+    family: "SSH"
+    severity: medium
+    cvss: 5.3
+    description: "The SSH server offers weak or broken encryption ciphers (such as arcfour, 3des, blowfish, cast128, or none)."
+    solution: "Disable weak ciphers in the SSH server configuration and allow only modern ciphers such as aes256-gcm, aes128-gcm, aes256-ctr, or chacha20-poly1305."
+
+  - id: RBS-1206
+    title: "SSH Terrapin prefix truncation vulnerability"
+    family: "SSH"
+    severity: medium
+    cvss: 5.9
+    description: "The SSH server offers ChaCha20-Poly1305 or CBC with Encrypt-then-MAC without advertising the strict key exchange extension (kex-strict-s-v00@openssh.com), allowing prefix truncation attacks."
+    solution: "Upgrade the SSH server to support strict key exchange (kex-strict) or disable affected ciphers and EtM MAC modes."
+    cves:
+      - "CVE-2023-48795"
+
+  - id: RBS-1301
+    title: "Redis server without authentication"
+    family: "Unauthenticated services"
+    severity: critical
+    cvss: 9.8
+    description: "The Redis server answers commands without a password. Anyone who can reach it can read or delete the data and often get code execution on the host."
+    solution: "Require authentication (requirepass / ACLs), bind Redis to trusted interfaces and enable protected-mode."
+
+  - id: RBS-1302
+    title: "Elasticsearch without authentication"
+    family: "Unauthenticated services"
+    severity: high
+    cvss: 7.5
+    description: "The Elasticsearch HTTP API answers without credentials, exposing every index."
+    solution: "Enable Elasticsearch security (xpack.security.enabled) and restrict network access."
+
+  - id: RBS-1303
+    title: "Docker remote API without authentication"
+    family: "Unauthenticated services"
+    severity: critical
+    cvss: 9.8
+    description: "The Docker Engine API is reachable without TLS client authentication. Anyone can run containers, which is equivalent to root on the host."
+    solution: "Do not expose the Docker socket over TCP, or protect it with mutual TLS."
+
+  - id: RBS-1304
+    title: "Memcached server without authentication"
+    family: "Unauthenticated services"
+    severity: medium
+    cvss: 5.3
+    description: "The memcached server answers commands without authentication, exposing cached data."
+    solution: "Bind memcached to localhost or a private interface, or enable SASL authentication."
+
+  - id: RBS-1305
+    title: "MongoDB server without authentication"
+    family: "Unauthenticated services"
+    severity: critical
+    cvss: 9.8
+    description: "The MongoDB server accepts commands without authentication, allowing any reachable client to read, modify, or delete databases."
+    solution: "Enable MongoDB access control (security.authorization: enabled), create administrative credentials, and bind MongoDB to trusted network interfaces."
+
+  - id: RBS-1306
+    title: "VNC server without authentication"
+    family: "Unauthenticated services"
+    severity: critical
+    cvss: 10
+    description: "The VNC server offers the 'None' security type: anyone can take control of the desktop."
+    solution: "Require a strong password or certificate authentication on the VNC server."
+
+  - id: RBS-1307
+    title: "Kubernetes Kubelet API without authentication"
+    family: "Unauthenticated services"
+    severity: critical
+    cvss: 9.8
+    description: "The Kubernetes Kubelet API answers requests without authentication, exposing cluster workloads and potentially allowing remote code execution in containers."
+    solution: "Disable anonymous authentication (--anonymous-auth=false), enable webhook authorization (--authorization-mode=Webhook), disable the read-only port (--read-only-port=0), and restrict network access."
+
+  - id: RBS-1308
+    title: "etcd key-value store without authentication"
+    family: "Unauthenticated services"
+    severity: critical
+    cvss: 9.8
+    description: "The etcd HTTP API responds without client authentication, which can expose cluster secrets and configuration data."
+    solution: "Enable client certificate authentication (--client-cert-auth) and role-based access control, and restrict etcd ports to control-plane hosts."
+
+  - id: RBS-1401
+    title: "SNMP agent with a default community"
+    family: "Unauthenticated services"
+    severity: high
+    cvss: 7.5
+    intrusive: true
+    description: "The SNMP agent answers to a default or well-known community string, which exposes device configuration and, with write access, allows changing it."
+    solution: "Change the community strings, restrict SNMP to management hosts and prefer SNMPv3 with authentication and privacy."
+
+  - id: RBS-1402
+    title: "DNS server allows recursive queries"
+    family: "Network services"
+    severity: medium
+    cvss: 5.0
+    description: "The DNS server resolves names for anyone. Open resolvers are used for DNS amplification attacks and cache poisoning."
+    solution: "Allow recursion only for internal clients."
+
+  - id: RBS-1404
+    title: "SSDP/UPnP service answering"
+    family: "Network services"
+    severity: info
+    description: "The host answers SSDP (UPnP discovery) requests. It reveals device details and can be abused for reflection if reachable from untrusted networks."
+    solution: "Disable UPnP if not needed, and never expose it to untrusted networks."
+
+  - id: RBS-1405
+    title: "Memcached UDP enabled (DDoS amplification)"
+    family: "Network services"
+    severity: high
+    cvss: 7.5
+    description: "Memcached answers over UDP and can be abused for reflected DDoS attacks with very high amplification."
+    solution: "Disable the UDP listener (-U 0)."
+    cves:
+      - "CVE-2018-1000115"
+
+  - id: RBS-1501
+    title: "Web server version disclosure"
+    family: "Web servers"
+    severity: info
+    description: "The web server reveals its product and version in the HTTP headers, which helps attackers pick exploits."
+    solution: "Hide the version (e.g. ServerTokens Prod on Apache, server_tokens off on nginx)."
+
+  - id: RBS-1502
+    title: "Web login form sent over cleartext HTTP"
+    family: "Web servers"
+    severity: low
+    cvss: 2.6
+    description: "A page served over plain HTTP contains a password field, so credentials travel unencrypted."
+    solution: "Serve the application over HTTPS only and redirect HTTP to HTTPS."
+
+  - id: RBS-1601
+    title: "Industrial control protocol exposed"
+    family: "Industrial (OT)"
+    severity: medium
+    cvss: 5.3
+    description: "The host exposes an industrial protocol (Modbus, S7, BACnet, EtherNet/IP, DNP3, IEC 60870-5-104, OPC UA or Niagara Fox). Most of them have no authentication: anyone reaching the port can read and often write process values."
+    solution: "Isolate OT devices in their own zone (IEC 62443), allow the protocol only from the engineering and SCADA hosts and monitor it."
+
+  - id: RBS-1602
+    title: "Remote Desktop (RDP) enabled"
+    family: "Windows"
+    severity: info
+    description: "The host accepts Remote Desktop connections. RDP is a frequent target of brute force and of critical vulnerabilities (e.g. BlueKeep)."
+    solution: "Expose RDP only through a VPN or gateway, require Network Level Authentication and keep the host patched."

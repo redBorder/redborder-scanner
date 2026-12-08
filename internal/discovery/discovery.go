@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -43,8 +44,24 @@ func Sweep(ctx context.Context, addrs []netip.Addr, o Options) map[netip.Addr]*A
 	var mu sync.Mutex
 
 	if o.ICMP {
-		for a, ttl := range pingSweep(ctx, addrs, o.Dialer.Limiter, o.Timeout) {
+		var lim *netutil.Limiter
+		if o.Dialer != nil {
+			lim = o.Dialer.Limiter
+		}
+		for a, ttl := range pingSweep(ctx, addrs, lim, o.Timeout) {
 			alive[a] = &Alive{Reason: "icmp", TTL: ttl}
+		}
+		hasV6 := false
+		for _, a := range addrs {
+			if a.Is6() {
+				hasV6 = true
+				break
+			}
+		}
+		if hasV6 && ctx.Err() == nil {
+			for a, ttl := range pingSweep6(ctx, addrs, lim, o.Timeout) {
+				alive[a] = &Alive{Reason: "icmp", TTL: ttl}
+			}
 		}
 	}
 	if !o.TCP || ctx.Err() != nil {
@@ -127,17 +144,46 @@ func itoa(i int) string { return strconv.Itoa(i) }
 // ICMP
 // ---------------------------------------------------------------------
 
-// pingSweep sends one ICMP echo per IPv4 address and collects replies until
-// timeout after the last request. It needs a raw socket (root) to read the
+const icmpPayload = "rbscan01"
+
+func isTempRecvErr(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR)
+}
+
+func waitRetryDelay(ctx context.Context, done <-chan struct{}, d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	start := time.Now()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-t.C:
+	}
+	return time.Since(start)
+}
+
+// pingSweep sends ICMP echo requests per IPv4 address (with one retry pass
+// for hosts that did not answer quickly) and collects replies until timeout
+// or until every target has answered. It needs a raw socket (root) to read the
 // reply TTL; without privileges it falls back to an unprivileged ping socket
 // (net.ipv4.ping_group_range) and reports TTL 0.
 func pingSweep(ctx context.Context, addrs []netip.Addr, lim *netutil.Limiter, timeout time.Duration) map[netip.Addr]int {
 	res := map[netip.Addr]int{}
+	wanted := make(map[[4]byte]netip.Addr, len(addrs))
 	var v4 []netip.Addr
 	for _, a := range addrs {
-		if a.Is4() {
-			v4 = append(v4, a)
+		if !a.Is4() {
+			continue
 		}
+		k := a.As4()
+		if _, dup := wanted[k]; dup {
+			continue
+		}
+		wanted[k] = a
+		v4 = append(v4, a)
 	}
 	if len(v4) == 0 {
 		return res
@@ -152,16 +198,17 @@ func pingSweep(ctx context.Context, addrs []netip.Addr, lim *netutil.Limiter, ti
 		}
 	}
 	defer syscall.Close(fd)
-	tv := syscall.NsecToTimeval((200 * time.Millisecond).Nanoseconds())
+	rcvTimeout := 200 * time.Millisecond
+	if timeout > 0 && timeout < rcvTimeout {
+		rcvTimeout = max(timeout, 10*time.Millisecond)
+	}
+	tv := syscall.NsecToTimeval(rcvTimeout.Nanoseconds())
 	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
 
-	wanted := make(map[[4]byte]netip.Addr, len(v4))
-	for _, a := range v4 {
-		wanted[a.As4()] = a
-	}
+	id := uint16(os.Getpid() & 0xffff)
 	var mu sync.Mutex
 	done := make(chan struct{})
-	deadline := time.Now().Add(24 * time.Hour) // moved to now+timeout once every request is sent
+	deadline := time.Now().Add(24 * time.Hour) // moved to now+remaining once requests are sent
 	var deadlineMu sync.Mutex
 
 	go func() {
@@ -174,28 +221,28 @@ func pingSweep(ctx context.Context, addrs []netip.Addr, lim *netutil.Limiter, ti
 			if time.Now().After(dl) || ctx.Err() != nil {
 				return
 			}
+			mu.Lock()
+			allDone := len(res) == len(v4)
+			mu.Unlock()
+			if allDone {
+				return
+			}
 			n, from, err := syscall.Recvfrom(fd, buf, 0)
-			if err != nil || n <= 0 {
+			if err != nil {
+				if isTempRecvErr(err) {
+					continue
+				}
+				return
+			}
+			if n <= 0 {
 				continue
 			}
 			sa, ok := from.(*syscall.SockaddrInet4)
 			if !ok {
 				continue
 			}
-			pkt := buf[:n]
-			ttl := 0
-			if raw {
-				if len(pkt) < 20 {
-					continue
-				}
-				ihl := int(pkt[0]&0x0f) * 4
-				ttl = int(pkt[8])
-				if len(pkt) < ihl+8 {
-					continue
-				}
-				pkt = pkt[ihl:]
-			}
-			if len(pkt) < 8 || pkt[0] != 0 { // echo reply
+			ttl, ok := parseICMPv4Reply(buf[:n], raw, id)
+			if !ok {
 				continue
 			}
 			if a, ok := wanted[sa.Addr]; ok {
@@ -203,12 +250,15 @@ func pingSweep(ctx context.Context, addrs []netip.Addr, lim *netutil.Limiter, ti
 				if _, seen := res[a]; !seen {
 					res[a] = ttl
 				}
+				doneAll := len(res) == len(v4)
 				mu.Unlock()
+				if doneAll {
+					return
+				}
 			}
 		}
 	}()
 
-	id := uint16(os.Getpid() & 0xffff)
 	for i, a := range v4 {
 		if lim.Wait(ctx) != nil {
 			break
@@ -217,12 +267,225 @@ func pingSweep(ctx context.Context, addrs []netip.Addr, lim *netutil.Limiter, ti
 		sa := &syscall.SockaddrInet4{Addr: a.As4()}
 		_ = syscall.Sendto(fd, msg, 0, sa)
 	}
-	// wait for late replies
+
+	var waited time.Duration
+	if ctx.Err() == nil {
+		mu.Lock()
+		pending := len(res) < len(v4)
+		mu.Unlock()
+		if pending {
+			retryWait := min(timeout/3, 300*time.Millisecond)
+			waited = waitRetryDelay(ctx, done, retryWait)
+		}
+		if ctx.Err() == nil {
+			var missing []netip.Addr
+			mu.Lock()
+			for _, a := range v4 {
+				if _, seen := res[a]; !seen {
+					missing = append(missing, a)
+				}
+			}
+			mu.Unlock()
+			for i, a := range missing {
+				if lim.Wait(ctx) != nil {
+					break
+				}
+				msg := echoRequest(id, uint16(len(v4)+i))
+				sa := &syscall.SockaddrInet4{Addr: a.As4()}
+				_ = syscall.Sendto(fd, msg, 0, sa)
+			}
+		}
+	}
+
+	rem := timeout - waited
+	if rem < 0 {
+		rem = 0
+	}
 	deadlineMu.Lock()
-	deadline = time.Now().Add(timeout)
+	deadline = time.Now().Add(rem)
 	deadlineMu.Unlock()
 	<-done
 	return res
+}
+
+// pingSweep6 sends ICMPv6 echo requests per IPv6 address (with one retry pass
+// for hosts that did not answer quickly) and collects replies until timeout
+// or until every target has answered. On a raw socket it enables
+// IPV6_RECVHOPLIMIT to extract the Hop Limit (TTL) from ancillary data.
+func pingSweep6(ctx context.Context, addrs []netip.Addr, lim *netutil.Limiter, timeout time.Duration) map[netip.Addr]int {
+	res := map[netip.Addr]int{}
+	wanted := make(map[[16]byte]netip.Addr, len(addrs))
+	var v6 []netip.Addr
+	for _, a := range addrs {
+		if !a.Is6() {
+			continue
+		}
+		k := a.As16()
+		if _, dup := wanted[k]; dup {
+			continue
+		}
+		wanted[k] = a
+		v6 = append(v6, a)
+	}
+	if len(v6) == 0 {
+		return res
+	}
+	raw := true
+	fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_ICMPV6)
+	if err != nil {
+		raw = false
+		fd, err = syscall.Socket(syscall.AF_INET6, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMPV6)
+		if err != nil {
+			return res
+		}
+	}
+	defer syscall.Close(fd)
+	rcvTimeout := 200 * time.Millisecond
+	if timeout > 0 && timeout < rcvTimeout {
+		rcvTimeout = max(timeout, 10*time.Millisecond)
+	}
+	tv := syscall.NsecToTimeval(rcvTimeout.Nanoseconds())
+	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+	if raw {
+		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_RECVHOPLIMIT, 1)
+	}
+
+	id := uint16(os.Getpid() & 0xffff)
+	var mu sync.Mutex
+	done := make(chan struct{})
+	deadline := time.Now().Add(24 * time.Hour)
+	var deadlineMu sync.Mutex
+
+	go func() {
+		defer close(done)
+		buf := make([]byte, 1500)
+		oob := make([]byte, 128)
+		for {
+			deadlineMu.Lock()
+			dl := deadline
+			deadlineMu.Unlock()
+			if time.Now().After(dl) || ctx.Err() != nil {
+				return
+			}
+			mu.Lock()
+			allDone := len(res) == len(v6)
+			mu.Unlock()
+			if allDone {
+				return
+			}
+			n, oobn, _, from, err := syscall.Recvmsg(fd, buf, oob, 0)
+			if err != nil {
+				if isTempRecvErr(err) {
+					continue
+				}
+				return
+			}
+			if n <= 0 {
+				continue
+			}
+			sa, ok := from.(*syscall.SockaddrInet6)
+			if !ok {
+				continue
+			}
+			if !parseICMPv6Reply(buf[:n], raw, id) {
+				continue
+			}
+			ttl := 0
+			if raw && oobn > 0 {
+				ttl = parseHopLimit(oob[:oobn])
+			}
+			if a, ok := wanted[sa.Addr]; ok {
+				mu.Lock()
+				if _, seen := res[a]; !seen {
+					res[a] = ttl
+				}
+				doneAll := len(res) == len(v6)
+				mu.Unlock()
+				if doneAll {
+					return
+				}
+			}
+		}
+	}()
+
+	send6 := func(a netip.Addr, seq uint16) {
+		msg := echoRequest6(id, seq)
+		sa := &syscall.SockaddrInet6{Addr: a.As16()}
+		if z := a.Zone(); z != "" {
+			if iface, err := net.InterfaceByName(z); err == nil {
+				sa.ZoneId = uint32(iface.Index)
+			}
+		}
+		_ = syscall.Sendto(fd, msg, 0, sa)
+	}
+
+	for i, a := range v6 {
+		if lim.Wait(ctx) != nil {
+			break
+		}
+		send6(a, uint16(i))
+	}
+
+	var waited time.Duration
+	if ctx.Err() == nil {
+		mu.Lock()
+		pending := len(res) < len(v6)
+		mu.Unlock()
+		if pending {
+			retryWait := min(timeout/3, 300*time.Millisecond)
+			waited = waitRetryDelay(ctx, done, retryWait)
+		}
+		if ctx.Err() == nil {
+			var missing []netip.Addr
+			mu.Lock()
+			for _, a := range v6 {
+				if _, seen := res[a]; !seen {
+					missing = append(missing, a)
+				}
+			}
+			mu.Unlock()
+			for i, a := range missing {
+				if lim.Wait(ctx) != nil {
+					break
+				}
+				send6(a, uint16(len(v6)+i))
+			}
+		}
+	}
+
+	rem := timeout - waited
+	if rem < 0 {
+		rem = 0
+	}
+	deadlineMu.Lock()
+	deadline = time.Now().Add(rem)
+	deadlineMu.Unlock()
+	<-done
+	return res
+}
+
+func parseICMPv4Reply(pkt []byte, raw bool, wantID uint16) (ttl int, ok bool) {
+	if raw {
+		if len(pkt) < 20 {
+			return 0, false
+		}
+		ihl := int(pkt[0]&0x0f) * 4
+		if ihl < 20 || len(pkt) < ihl+8 {
+			return 0, false
+		}
+		ttl = int(pkt[8])
+		pkt = pkt[ihl:]
+	}
+	if len(pkt) < 16 || pkt[0] != 0 || pkt[1] != 0 {
+		return 0, false
+	}
+	if string(pkt[8:16]) != icmpPayload {
+		return 0, false
+	}
+	if raw && binary.BigEndian.Uint16(pkt[4:6]) != wantID {
+		return 0, false
+	}
+	return ttl, true
 }
 
 func echoRequest(id, seq uint16) []byte {
@@ -230,9 +493,47 @@ func echoRequest(id, seq uint16) []byte {
 	b[0] = 8 // echo request
 	binary.BigEndian.PutUint16(b[4:], id)
 	binary.BigEndian.PutUint16(b[6:], seq)
-	copy(b[8:], "rbscan01")
+	copy(b[8:], icmpPayload)
 	binary.BigEndian.PutUint16(b[2:], checksum(b))
 	return b
+}
+
+func echoRequest6(id, seq uint16) []byte {
+	b := make([]byte, 16)
+	b[0] = 128 // ICMPv6 echo request (kernel computes checksum)
+	binary.BigEndian.PutUint16(b[4:], id)
+	binary.BigEndian.PutUint16(b[6:], seq)
+	copy(b[8:], icmpPayload)
+	return b
+}
+
+func parseICMPv6Reply(pkt []byte, raw bool, wantID uint16) bool {
+	if len(pkt) < 16 || pkt[0] != 129 || pkt[1] != 0 {
+		return false
+	}
+	if string(pkt[8:16]) != icmpPayload {
+		return false
+	}
+	if raw && binary.BigEndian.Uint16(pkt[4:6]) != wantID {
+		return false
+	}
+	return true
+}
+
+func parseHopLimit(oob []byte) int {
+	cmsgs, err := syscall.ParseSocketControlMessage(oob)
+	if err != nil {
+		return 0
+	}
+	for _, cm := range cmsgs {
+		if cm.Header.Level == syscall.IPPROTO_IPV6 && cm.Header.Type == syscall.IPV6_HOPLIMIT && len(cm.Data) >= 4 {
+			hl := int(binary.NativeEndian.Uint32(cm.Data[:4]))
+			if hl > 0 && hl <= 255 {
+				return hl
+			}
+		}
+	}
+	return 0
 }
 
 func checksum(b []byte) uint16 {
@@ -253,16 +554,38 @@ func checksum(b []byte) uint16 {
 // Neighbour table and names
 // ---------------------------------------------------------------------
 
-// NeighbourMACs reads the kernel ARP table (/proc/net/arp): hosts on the same
+const (
+	sizeofNdMsg = 12
+
+	ndaDst    = 1
+	ndaLLAddr = 2
+
+	nudReachable = 0x02
+	nudStale     = 0x04
+	nudDelay     = 0x08
+	nudProbe     = 0x10
+	nudPermanent = 0x80
+	nudValidMask = nudReachable | nudStale | nudDelay | nudProbe | nudPermanent
+)
+
+// NeighbourMACs reads the kernel IPv4 and IPv6 neighbour table via netlink
+// (falling back to /proc/net/arp if netlink is unavailable): hosts on the same
 // L2 segment as the scanner that answered get their MAC address.
 func NeighbourMACs() map[netip.Addr]string {
-	out := map[netip.Addr]string{}
+	if nl, err := queryNetlinkNeigh(); err == nil {
+		return nl
+	}
 	f, err := os.Open("/proc/net/arp")
 	if err != nil {
-		return out
+		return map[netip.Addr]string{}
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return parseProcARP(f)
+}
+
+func parseProcARP(r io.Reader) map[netip.Addr]string {
+	out := map[netip.Addr]string{}
+	sc := bufio.NewScanner(r)
 	sc.Scan() // header
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
@@ -274,6 +597,128 @@ func NeighbourMACs() map[netip.Addr]string {
 		}
 	}
 	return out
+}
+
+func queryNetlinkNeigh() (map[netip.Addr]string, error) {
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW, syscall.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(fd)
+	tv := syscall.NsecToTimeval((2 * time.Second).Nanoseconds())
+	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+
+	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
+		return nil, err
+	}
+
+	const reqLen = syscall.NLMSG_HDRLEN + sizeofNdMsg
+	var req [reqLen]byte
+	binary.NativeEndian.PutUint32(req[0:4], reqLen)
+	binary.NativeEndian.PutUint16(req[4:6], syscall.RTM_GETNEIGH)
+	binary.NativeEndian.PutUint16(req[6:8], syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP)
+	binary.NativeEndian.PutUint32(req[8:12], 1)
+
+	if err := syscall.Sendto(fd, req[:], 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
+		return nil, err
+	}
+
+	out := map[netip.Addr]string{}
+	buf := make([]byte, 65536)
+	for {
+		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return nil, err
+		}
+		if n <= 0 {
+			return nil, io.EOF
+		}
+		msgs, err := syscall.ParseNetlinkMessage(buf[:n])
+		if err != nil {
+			return nil, err
+		}
+		done := false
+		for _, m := range msgs {
+			switch m.Header.Type {
+			case syscall.NLMSG_DONE:
+				done = true
+			case syscall.NLMSG_ERROR:
+				return nil, syscall.EINVAL
+			}
+		}
+		for a, mac := range parseNetlinkNeigh(msgs) {
+			out[a] = mac
+		}
+		if done {
+			return out, nil
+		}
+	}
+}
+
+func parseNetlinkNeigh(msgs []syscall.NetlinkMessage) map[netip.Addr]string {
+	out := map[netip.Addr]string{}
+	for _, m := range msgs {
+		if m.Header.Type != syscall.RTM_NEWNEIGH || len(m.Data) < sizeofNdMsg {
+			continue
+		}
+		family := m.Data[0]
+		if family != syscall.AF_INET && family != syscall.AF_INET6 {
+			continue
+		}
+		state := binary.NativeEndian.Uint16(m.Data[8:10])
+		if state&nudValidMask == 0 {
+			continue
+		}
+		var (
+			addr   netip.Addr
+			hasIP  bool
+			lladdr []byte
+		)
+		b := m.Data[sizeofNdMsg:]
+		for len(b) >= syscall.SizeofRtAttr {
+			rtaLen := int(binary.NativeEndian.Uint16(b[0:2]))
+			rtaType := binary.NativeEndian.Uint16(b[2:4])
+			if rtaLen < syscall.SizeofRtAttr || rtaLen > len(b) {
+				break
+			}
+			val := b[syscall.SizeofRtAttr:rtaLen]
+			switch rtaType {
+			case ndaDst:
+				if family == syscall.AF_INET && len(val) == 4 {
+					addr = netip.AddrFrom4([4]byte(val))
+					hasIP = true
+				} else if family == syscall.AF_INET6 && len(val) == 16 {
+					addr = netip.AddrFrom16([16]byte(val))
+					hasIP = true
+				}
+			case ndaLLAddr:
+				if len(val) == 6 {
+					lladdr = val
+				}
+			}
+			step := (rtaLen + 3) &^ 3
+			if step <= 0 || step > len(b) {
+				break
+			}
+			b = b[step:]
+		}
+		if hasIP && len(lladdr) == 6 && !isZeroMAC(lladdr) {
+			out[addr] = net.HardwareAddr(lladdr).String()
+		}
+	}
+	return out
+}
+
+func isZeroMAC(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // ReverseName resolves the PTR record of a.

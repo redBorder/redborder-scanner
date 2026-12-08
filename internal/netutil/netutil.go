@@ -26,15 +26,26 @@ func NewLimiter(rate int) *Limiter {
 	if rate <= 0 {
 		return &Limiter{}
 	}
-	return &Limiter{interval: time.Second / time.Duration(rate)}
+	interval := time.Second / time.Duration(rate)
+	if interval <= 0 {
+		interval = time.Nanosecond
+	}
+	return &Limiter{interval: interval}
 }
 
 // Wait blocks until the next operation is allowed or ctx ends.
 func (l *Limiter) Wait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if l == nil || l.interval == 0 {
-		return ctx.Err()
+		return nil
 	}
 	l.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return err
+	}
 	now := time.Now()
 	if l.next.Before(now) {
 		l.next = now
@@ -55,10 +66,60 @@ func (l *Limiter) Wait(ctx context.Context) error {
 	}
 }
 
-// Dialer opens rate-limited TCP connections.
+const (
+	minOpenFDs     = 64
+	maxOpenFDs     = 4096
+	reservedFDs    = 128
+	fallbackMaxFDs = 512
+)
+
+func defaultMaxOpen() int {
+	var rlim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rlim); err != nil {
+		return fallbackMaxFDs
+	}
+	if rlim.Cur <= reservedFDs+minOpenFDs {
+		return minOpenFDs
+	}
+	avail := rlim.Cur - reservedFDs
+	if avail > maxOpenFDs {
+		return maxOpenFDs
+	}
+	return int(avail)
+}
+
+// Dialer opens rate-limited TCP and UDP connections bounded by an FD semaphore.
 type Dialer struct {
 	Limiter *Limiter
 	Timeout time.Duration
+	MaxOpen int
+
+	semOnce sync.Once
+	sem     chan struct{}
+}
+
+func (d *Dialer) semaphore() chan struct{} {
+	d.semOnce.Do(func() {
+		n := d.MaxOpen
+		if n <= 0 {
+			n = defaultMaxOpen()
+		}
+		d.sem = make(chan struct{}, n)
+	})
+	return d.sem
+}
+
+func (d *Dialer) acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sem := d.semaphore()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	}
 }
 
 // Addr formats host:port for IPv4 and IPv6.
@@ -71,17 +132,27 @@ func (d *Dialer) Dial(ctx context.Context, ip netip.Addr, port int) (net.Conn, e
 	if err := d.Limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
+	release, err := d.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	nd := net.Dialer{Timeout: d.Timeout}
 	return nd.DialContext(ctx, "tcp", Addr(ip, port))
 }
 
 // DialTimed connects to ip:port over TCP with its own timeout and returns
 // how long the connection attempt took on the wire (without the wait for
-// the limiter): a round trip when the port answered (open or RST).
+// the limiter or semaphore): a round trip when the port answered (open or RST).
 func (d *Dialer) DialTimed(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error) {
 	if err := d.Limiter.Wait(ctx); err != nil {
 		return nil, 0, err
 	}
+	release, err := d.acquire(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
 	nd := net.Dialer{Timeout: timeout}
 	start := time.Now()
 	c, err := nd.DialContext(ctx, "tcp", Addr(ip, port))
@@ -101,6 +172,11 @@ func (d *Dialer) DialUDP(ctx context.Context, ip netip.Addr, port int) (net.Conn
 	if err := d.Limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
+	release, err := d.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	nd := net.Dialer{Timeout: d.Timeout}
 	return nd.DialContext(ctx, "udp", Addr(ip, port))
 }
@@ -109,6 +185,14 @@ func (d *Dialer) DialUDP(ctx context.Context, ip netip.Addr, port int) (net.Conn
 // the host is alive.
 func IsRefused(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// IsResourceExhausted tells whether a dial error indicates local FD or
+// ephemeral port exhaustion rather than a target or network failure.
+func IsResourceExhausted(err error) bool {
+	return errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
 // LocalAddrs returns the (non loopback) addresses of the interfaces of this

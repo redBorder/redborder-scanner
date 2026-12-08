@@ -49,9 +49,15 @@ func NewClient(callbackURL, token string, insecureTLS bool) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecureTLS} //nolint:gosec // cluster-internal self-signed certificate, opt-in per job
 	return &Client{
-		base:       strings.TrimRight(callbackURL, "/"),
-		token:      token,
-		http:       &http.Client{Transport: tr, Timeout: 60 * time.Second},
+		base:  strings.TrimRight(callbackURL, "/"),
+		token: token,
+		http: &http.Client{
+			Transport: tr,
+			Timeout:   60 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		Retries:    4,
 		Persist:    map[string]time.Duration{"hosts": PersistFor, "finish": PersistFor},
 		MaxBackoff: 30 * time.Second,
@@ -71,15 +77,29 @@ func (c *Client) Post(ctx context.Context, event string, body any) (*Reply, erro
 	}
 	persist, persistent := c.Persist[event]
 	deadline := time.Now().Add(persist)
+	lastAttempt := false
 	for attempt := 0; persistent || attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
-			if persistent && time.Now().Add(backoff).After(deadline) {
-				break
+			wait := backoff
+			if persistent {
+				if lastAttempt {
+					break
+				}
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					break
+				}
+				if wait >= rem {
+					wait = rem
+					lastAttempt = true
+				}
 			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return nil, ctx.Err()
-			case <-time.After(backoff):
+			case <-timer.C:
 			}
 			backoff *= 2
 			if c.MaxBackoff > 0 && backoff > c.MaxBackoff {
