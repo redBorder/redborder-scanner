@@ -73,7 +73,7 @@ exit 0
 
 %files
 %license LICENSE
-%doc README.md
+%doc README.md docs/rules.md
 /usr/lib/redborder/bin/rb-scanner
 %{_unitdir}/rb-scanner-run@.service
 %{_datadir}/polkit-1/rules.d/50-redborder-scanner.rules

@@ -83,10 +83,12 @@ type OTPort struct {
 
 // PortsConfig holds the resolved port lists and lookup maps in a Pack.
 type PortsConfig struct {
-	Common         []int
-	DiscoveryTCP   []int
-	UDP            []int
+	Common            []int
+	DiscoveryTCP      []int
+	DiscoveryTCPLarge []int
+	UDP               []int
 	TLSPorts       map[int]bool
+	HTTPPorts      map[int]bool
 	WellKnownNames map[int]string
 	OTPorts        map[int]OTPort
 }
@@ -252,12 +254,16 @@ type ruleFile struct {
 type portsFile struct {
 	Common          []int          `yaml:"common"`
 	AddCommon       []int          `yaml:"add_common"`
-	DiscoveryTCP    []int          `yaml:"discovery_tcp"`
-	AddDiscoveryTCP []int          `yaml:"add_discovery_tcp"`
+	DiscoveryTCP         []int          `yaml:"discovery_tcp"`
+	AddDiscoveryTCP      []int          `yaml:"add_discovery_tcp"`
+	DiscoveryTCPLarge    []int          `yaml:"discovery_tcp_large"`
+	AddDiscoveryTCPLarge []int          `yaml:"add_discovery_tcp_large"`
 	UDP             []int          `yaml:"udp"`
 	AddUDP          []int          `yaml:"add_udp"`
 	TLSPorts        []int          `yaml:"tls_ports"`
 	AddTLSPorts     []int          `yaml:"add_tls_ports"`
+	HTTPPorts       []int          `yaml:"http_ports"`
+	AddHTTPPorts    []int          `yaml:"add_http_ports"`
 	WellKnownNames  map[int]string `yaml:"well_known_names"`
 	OTPorts         map[int]OTPort `yaml:"ot_ports"`
 }

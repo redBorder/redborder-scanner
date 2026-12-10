@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -881,4 +882,74 @@ func TestMongoDBProbes(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestTLSProtocolsParallelAndDeterministic(t *testing.T) {
+	cert := makeSelfSignedCert(t, 2048, time.Now().Add(-time.Hour), time.Now().Add(365*24*time.Hour), x509.SHA256WithRSA)
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS10,
+		MaxVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{
+			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			tls.TLS_RSA_WITH_RC4_128_SHA,
+		},
+		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			// Reverse-order delays so later probes finish before earlier probes:
+			// sequential total >= 920ms; parallel max ~260ms.
+			delay := 200 * time.Millisecond
+			switch {
+			case len(chi.SupportedVersions) == 1 && chi.SupportedVersions[0] == tls.VersionTLS10:
+				delay = 260 * time.Millisecond
+			case len(chi.SupportedVersions) == 1 && chi.SupportedVersions[0] == tls.VersionTLS11:
+				delay = 240 * time.Millisecond
+			case slices.Contains(chi.CipherSuites, tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA):
+				delay = 220 * time.Millisecond
+			case slices.Contains(chi.CipherSuites, tls.TLS_RSA_WITH_RC4_128_SHA):
+				delay = 200 * time.Millisecond
+			}
+			time.Sleep(delay)
+			return &cert, nil
+		},
+	}
+
+	ip, port := serve(t, func(c net.Conn) {
+		tc := tls.Server(c, tlsCfg)
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+		_ = tc.Close()
+	})
+
+	a := &analyzer{
+		ctx:  context.Background(),
+		ip:   ip,
+		port: port,
+		o:    opts(),
+		info: &HostInfo{},
+		res:  Result{Service: report.Service{Port: port, Protocol: "tcp"}},
+	}
+
+	start := time.Now()
+	a.tlsProtocolsWith(a.dial)
+	elapsed := time.Since(start)
+
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("tlsProtocolsWith took %v, want < 500ms (probes did not run in parallel)", elapsed)
+	}
+
+	wantOrder := []string{
+		checks.TLS10Enabled,
+		checks.TLS11Enabled,
+		checks.TLSSweet32,
+		checks.TLSRC4,
+	}
+	if len(a.res.Findings) != len(wantOrder) {
+		t.Fatalf("expected %d findings %v, got %d: %+v", len(wantOrder), wantOrder, len(a.res.Findings), a.res.Findings)
+	}
+	for i, want := range wantOrder {
+		if a.res.Findings[i].CheckID != want {
+			t.Fatalf("finding[%d] = %s, want %s (full order: %+v)", i, a.res.Findings[i].CheckID, want, a.res.Findings)
+		}
+	}
 }

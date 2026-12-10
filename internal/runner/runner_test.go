@@ -23,6 +23,7 @@ import (
 	"redborder-scanner/internal/fingerprint"
 	"redborder-scanner/internal/job"
 	"redborder-scanner/internal/netutil"
+	"redborder-scanner/internal/portscan"
 	"redborder-scanner/internal/report"
 	"redborder-scanner/internal/rules"
 )
@@ -693,7 +694,10 @@ func TestScanHostForwardsHostnameHeader(t *testing.T) {
 				defer conn.Close()
 				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 				buf := make([]byte, 1024)
-				n, _ := conn.Read(buf)
+				n, err := conn.Read(buf)
+				if err != nil || n == 0 {
+					return
+				}
 				for _, line := range strings.Split(string(buf[:n]), "\r\n") {
 					if strings.HasPrefix(strings.ToLower(line), "host:") {
 						mu.Lock()
@@ -949,5 +953,609 @@ func TestCancelSharedBudgetForFlushAndFinish(t *testing.T) {
 	if totalAfterCancel > maxAllowed {
 		t.Fatalf("combined cancel flush+finish exceeded CancelFlushTimeout: total=%s (hostsDur=%s finishDur=%s budget=%s)",
 			totalAfterCancel, hd, fd, CancelFlushTimeout)
+	}
+}
+
+func TestPerHostRate(t *testing.T) {
+	cases := []struct {
+		name string
+		p    job.Policy
+		want int
+	}{
+		{name: "unlimited", p: job.Policy{Rate: 0}, want: 0},
+		{name: "negative", p: job.Policy{Rate: -10}, want: 0},
+		{name: "safe_mode_unlimited", p: job.Policy{Rate: 0, SafeMode: true}, want: 0},
+		{name: "safe_mode_caps_at_50", p: job.Policy{Rate: 1000, SafeMode: true}, want: 50},
+		{name: "safe_mode_respects_lower_rate", p: job.Policy{Rate: 25, SafeMode: true}, want: 25},
+		{name: "normal_1000", p: job.Policy{Rate: 1000}, want: 250},
+		{name: "normal_4000", p: job.Policy{Rate: 4000}, want: 1000},
+		{name: "normal_100", p: job.Policy{Rate: 100}, want: 100},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := perHostRate(tc.p); got != tc.want {
+				t.Fatalf("perHostRate(%+v) = %d, want %d", tc.p, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunUsesSYNSweepWhenAvailable(t *testing.T) {
+	job.AllowLoopback = true
+	t.Cleanup(func() { job.AllowLoopback = false })
+
+	// Start an HTTP listener and a second open listener on 127.0.0.2.
+	// The SYN stub will report only httpPort as open; because preScanned skips
+	// TCPAdaptive, skippedPort must not appear when SYN sweep is used.
+	ln, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	httpPort := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+				buf := make([]byte, 512)
+				n, err := conn.Read(buf)
+				if err != nil || n == 0 {
+					return
+				}
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nServer: syn-stub-httpd/1.0\r\nConnection: close\r\n\r\nok"))
+			}(c)
+		}
+	}()
+	skippedPort := listenOn(t, "127.0.0.2", "SSH-2.0-OpenSSH_9.0\r\n", 0)
+
+	origLocal := localAddrs
+	localAddrs = func() map[netip.Addr]bool {
+		return map[netip.Addr]bool{netip.MustParseAddr("192.0.2.1"): true}
+	}
+	t.Cleanup(func() { localAddrs = origLocal })
+
+	origScan := scanHostFn
+	t.Cleanup(func() { scanHostFn = origScan })
+	scanHostFn = func(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *netutil.Dialer, fo fingerprint.Options, probed *atomic.Int64, logger *log.Logger) report.Host {
+		if hj.addr == netip.MustParseAddr("192.0.2.2") {
+			localHJ := hj
+			localHJ.addr = netip.MustParseAddr("127.0.0.2")
+			h := origScan(ctx, localHJ, portList, p, d, fo, probed, logger)
+			h.IP = hj.addr.String()
+			return h
+		}
+		return origScan(ctx, hj, portList, p, d, fo, probed, logger)
+	}
+
+	origSYN := synSweepFn
+	t.Cleanup(func() { synSweepFn = origSYN })
+
+	var (
+		mu       sync.Mutex
+		synCalls int
+		synHosts []netip.Addr
+		sawOpts  portscan.SYNOptions
+	)
+	synSweepFn = func(_ context.Context, hosts []netip.Addr, ports []int, o portscan.SYNOptions) (map[netip.Addr][]int, error) {
+		mu.Lock()
+		synCalls++
+		synHosts = append(synHosts, hosts...)
+		sawOpts = o
+		mu.Unlock()
+		if o.Probed != nil {
+			o.Probed.Add(int64(len(hosts) * len(ports)))
+		}
+		out := make(map[netip.Addr][]int, len(hosts))
+		for _, h := range hosts {
+			out[h] = []int{httpPort}
+		}
+		return out, nil
+	}
+
+	portsSpec := strconv.Itoa(httpPort) + "," + strconv.Itoa(skippedPort)
+	j := testJob(portsSpec)
+	j.Targets = []string{"192.0.2.1", "192.0.2.2"}
+	j.Policy.PingICMP = false
+	j.Policy.PingTCP = false
+	j.Policy.AssumeUp = true
+	j.Policy.Rate = 1000
+
+	f := &fakePoster{}
+	fin := RunWithRules(context.Background(), j, rules.Default(), f, log.New(io.Discard, "", 0))
+	if fin.Status != report.StatusCompleted {
+		t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+	}
+	if synCalls != 1 {
+		t.Fatalf("synCalls = %d, want 1", synCalls)
+	}
+	wantHosts := []netip.Addr{netip.MustParseAddr("192.0.2.2")}
+	if !reflect.DeepEqual(synHosts, wantHosts) {
+		t.Fatalf("synSweepFn hosts = %v, want %v (must exclude localAddrs)", synHosts, wantHosts)
+	}
+	if sawOpts.Limiter == nil || sawOpts.HostLimiter == nil || sawOpts.Probed == nil {
+		t.Fatalf("expected Limiter, HostLimiter, and Probed in SYNOptions, got %+v", sawOpts)
+	}
+
+	byIP := map[string]report.Host{}
+	for _, h := range f.hosts {
+		byIP[h.IP] = h
+	}
+	if !byIP["192.0.2.1"].ScannerItself {
+		t.Fatalf("expected 192.0.2.1 marked ScannerItself, got %+v", byIP["192.0.2.1"])
+	}
+	h2 := byIP["192.0.2.2"]
+	if len(h2.Services) != 1 || h2.Services[0].Port != httpPort || h2.Services[0].Name != "http" {
+		t.Fatalf("expected only pre-scanned HTTP service on port %d (TCPAdaptive skipped), got %+v", httpPort, h2.Services)
+	}
+
+	// SafeMode must never invoke synSweepFn and must fall back to TCPAdaptive.
+	var safeCalls atomic.Int32
+	synSweepFn = func(_ context.Context, _ []netip.Addr, _ []int, _ portscan.SYNOptions) (map[netip.Addr][]int, error) {
+		safeCalls.Add(1)
+		return nil, errors.New("synSweepFn must not be called in SafeMode")
+	}
+	jSafe := testJob(portsSpec)
+	jSafe.Targets = []string{"192.0.2.2"}
+	jSafe.Policy.PingICMP = false
+	jSafe.Policy.PingTCP = false
+	jSafe.Policy.AssumeUp = true
+	jSafe.Policy.SafeMode = true
+
+	fSafe := &fakePoster{}
+	finSafe := RunWithRules(context.Background(), jSafe, rules.Default(), fSafe, log.New(io.Discard, "", 0))
+	if finSafe.Status != report.StatusCompleted {
+		t.Fatalf("safe mode status = %q (err=%q), want completed", finSafe.Status, finSafe.Error)
+	}
+	if safeCalls.Load() != 0 {
+		t.Fatalf("expected 0 synSweepFn calls in SafeMode, got %d", safeCalls.Load())
+	}
+	if len(fSafe.hosts) != 1 || len(fSafe.hosts[0].Services) != 2 {
+		t.Fatalf("expected TCPAdaptive in SafeMode to detect both open ports, got %+v", fSafe.hosts)
+	}
+}
+
+func TestRunFallsBackWhenSYNUnavailable(t *testing.T) {
+	job.AllowLoopback = true
+	t.Cleanup(func() { job.AllowLoopback = false })
+
+	origChunk := DiscoveryChunk
+	DiscoveryChunk = 1
+	t.Cleanup(func() { DiscoveryChunk = origChunk })
+
+	origLocal := localAddrs
+	localAddrs = func() map[netip.Addr]bool { return map[netip.Addr]bool{} }
+	t.Cleanup(func() { localAddrs = origLocal })
+
+	ssh1 := listenOn(t, "127.0.0.1", "SSH-2.0-OpenSSH_9.0\r\n", 0)
+	ssh2 := listenOn(t, "127.0.0.2", "SSH-2.0-OpenSSH_9.0\r\n", 0)
+
+	origScan := scanHostFn
+	t.Cleanup(func() { scanHostFn = origScan })
+	scanHostFn = func(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *netutil.Dialer, fo fingerprint.Options, probed *atomic.Int64, logger *log.Logger) report.Host {
+		localHJ := hj
+		switch hj.addr {
+		case netip.MustParseAddr("192.0.2.1"):
+			localHJ.addr = netip.MustParseAddr("127.0.0.1")
+		case netip.MustParseAddr("192.0.2.2"):
+			localHJ.addr = netip.MustParseAddr("127.0.0.2")
+		}
+		h := origScan(ctx, localHJ, portList, p, d, fo, probed, logger)
+		h.IP = hj.addr.String()
+		return h
+	}
+
+	origSYN := synSweepFn
+	t.Cleanup(func() { synSweepFn = origSYN })
+	var synCalls atomic.Int32
+	synSweepFn = func(_ context.Context, _ []netip.Addr, _ []int, _ portscan.SYNOptions) (map[netip.Addr][]int, error) {
+		synCalls.Add(1)
+		return nil, portscan.ErrSYNUnavailable
+	}
+
+	j := testJob(strconv.Itoa(ssh1) + "," + strconv.Itoa(ssh2))
+	j.Targets = []string{"192.0.2.1", "192.0.2.2"}
+	j.Policy.PingICMP = false
+	j.Policy.PingTCP = false
+	j.Policy.AssumeUp = true
+	j.Policy.MaxHosts = 1
+
+	f := &fakePoster{}
+	var logBuf bytes.Buffer
+	fin := RunWithRules(context.Background(), j, rules.Default(), f, log.New(&logBuf, "", 0))
+	if fin.Status != report.StatusCompleted {
+		t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+	}
+	if synCalls.Load() != 1 {
+		t.Fatalf("synSweepFn calls = %d, want 1 (must disable after ErrSYNUnavailable)", synCalls.Load())
+	}
+	if got := strings.Count(logBuf.String(), "raw SYN port scan unavailable"); got != 1 {
+		t.Fatalf("raw SYN port scan fallback warning count = %d, want 1 (logs: %q)", got, logBuf.String())
+	}
+	if len(f.hosts) != 2 {
+		t.Fatalf("hosts len = %d, want 2: %+v", len(f.hosts), f.hosts)
+	}
+	byIP := map[string]report.Host{}
+	for _, h := range f.hosts {
+		byIP[h.IP] = h
+	}
+	checkSSH := func(ip string, port int) {
+		t.Helper()
+		h := byIP[ip]
+		for _, s := range h.Services {
+			if s.Port == port && s.Name == "ssh" {
+				return
+			}
+		}
+		t.Fatalf("expected ssh on %s:%d via TCPAdaptive fallback, got %+v", ip, port, h.Services)
+	}
+	checkSSH("192.0.2.1", ssh1)
+	checkSSH("192.0.2.2", ssh2)
+}
+
+func TestRunRoutesZonedAndLoopbackToConnectWithoutDisablingSYN(t *testing.T) {
+	job.AllowLoopback = true
+	t.Cleanup(func() { job.AllowLoopback = false })
+
+	sshPort := listenOn(t, "127.0.0.2", "SSH-2.0-OpenSSH_9.0\r\n", 0)
+
+	origLocal := localAddrs
+	localAddrs = func() map[netip.Addr]bool { return map[netip.Addr]bool{} }
+	t.Cleanup(func() { localAddrs = origLocal })
+
+	origSYN := synSweepFn
+	t.Cleanup(func() { synSweepFn = origSYN })
+	var (
+		mu       sync.Mutex
+		synHosts []netip.Addr
+	)
+	synSweepFn = func(_ context.Context, hosts []netip.Addr, _ []int, o portscan.SYNOptions) (map[netip.Addr][]int, error) {
+		for _, h := range hosts {
+			if h.IsLoopback() || h.Zone() != "" {
+				return nil, portscan.ErrSYNUnavailable
+			}
+		}
+		mu.Lock()
+		synHosts = append(synHosts, hosts...)
+		mu.Unlock()
+		if o.Probed != nil {
+			o.Probed.Add(int64(len(hosts)))
+		}
+		out := make(map[netip.Addr][]int, len(hosts))
+		for _, h := range hosts {
+			out[h] = []int{sshPort}
+		}
+		return out, nil
+	}
+
+	origScan := scanHostFn
+	t.Cleanup(func() { scanHostFn = origScan })
+	preScannedByIP := map[string]bool{}
+	scanHostFn = func(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *netutil.Dialer, fo fingerprint.Options, probed *atomic.Int64, logger *log.Logger) report.Host {
+		mu.Lock()
+		preScannedByIP[hj.addr.String()] = hj.preScanned
+		mu.Unlock()
+		if hj.addr == netip.MustParseAddr("127.0.0.2") {
+			return origScan(ctx, hj, portList, p, d, fo, probed, logger)
+		}
+		var svcs []report.Service
+		for _, pt := range hj.openPorts {
+			svcs = append(svcs, report.Service{Port: pt, Protocol: "tcp"})
+		}
+		return report.Host{IP: hj.addr.String(), Services: svcs, Findings: []report.Finding{}}
+	}
+
+	j := testJob(strconv.Itoa(sshPort))
+	j.Targets = []string{"127.0.0.2", "fe80::1%eth0", "192.0.2.10", "192.0.2.11"}
+	j.Policy.PingICMP = false
+	j.Policy.PingTCP = false
+	j.Policy.AssumeUp = true
+	j.Policy.MaxHosts = 4
+
+	f := &fakePoster{}
+	fin := RunWithRules(context.Background(), j, rules.Default(), f, log.New(io.Discard, "", 0))
+	if fin.Status != report.StatusCompleted {
+		t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+	}
+
+	wantSYN := []netip.Addr{
+		netip.MustParseAddr("192.0.2.10"),
+		netip.MustParseAddr("192.0.2.11"),
+	}
+	if !reflect.DeepEqual(synHosts, wantSYN) {
+		t.Fatalf("synSweepFn hosts = %v, want %v (zoned and loopback must bypass SYN without disabling it)", synHosts, wantSYN)
+	}
+	if preScannedByIP["127.0.0.2"] {
+		t.Fatal("127.0.0.2 should fall back to connect scan (preScanned=false)")
+	}
+	if preScannedByIP["fe80::1%eth0"] {
+		t.Fatalf("%s should fall back to connect scan (preScanned=false)", "fe80::1%eth0")
+	}
+	if !preScannedByIP["192.0.2.10"] || !preScannedByIP["192.0.2.11"] {
+		t.Fatalf("normal hosts should stay SYN pre-scanned, got %v", preScannedByIP)
+	}
+
+	byIP := map[string]report.Host{}
+	for _, h := range f.hosts {
+		byIP[h.IP] = h
+	}
+	hLoop := byIP["127.0.0.2"]
+	foundSSH := false
+	for _, s := range hLoop.Services {
+		if s.Port == sshPort && s.Name == "ssh" {
+			foundSSH = true
+		}
+	}
+	if !foundSSH {
+		t.Fatalf("expected TCPAdaptive fallback to detect ssh on 127.0.0.2:%d, got %+v", sshPort, hLoop.Services)
+	}
+}
+
+func TestRunSYNProgressMonotonicWhenHostWorkBlocked(t *testing.T) {
+	origProgress := ProgressEvery
+	ProgressEvery = 20 * time.Millisecond
+	t.Cleanup(func() { ProgressEvery = origProgress })
+
+	origLocal := localAddrs
+	localAddrs = func() map[netip.Addr]bool { return map[netip.Addr]bool{} }
+	t.Cleanup(func() { localAddrs = origLocal })
+
+	origSYN := synSweepFn
+	t.Cleanup(func() { synSweepFn = origSYN })
+	origScan := scanHostFn
+	t.Cleanup(func() { scanHostFn = origScan })
+
+	releaseWave1 := make(chan struct{})
+	wave2Done := make(chan struct{})
+	var wave atomic.Int32
+	synSweepFn = func(_ context.Context, hosts []netip.Addr, ports []int, o portscan.SYNOptions) (map[netip.Addr][]int, error) {
+		w := wave.Add(1)
+		if o.Probed != nil {
+			o.Probed.Add(int64(len(hosts) * len(ports)))
+		}
+		if w == 2 {
+			// Wait past trackProbes's 1s ticker so wave 2's probes are credited
+			// to st.probed before synSweepFn returns while workers are still busy.
+			time.Sleep(1150 * time.Millisecond)
+			close(wave2Done)
+		}
+		out := make(map[netip.Addr][]int, len(hosts))
+		for _, h := range hosts {
+			out[h] = []int{}
+		}
+		return out, nil
+	}
+
+	var wave1Workers atomic.Int32
+	scanHostFn = func(_ context.Context, hj hostJob, _ []int, _ job.Policy, _ *netutil.Dialer, _ fingerprint.Options, _ *atomic.Int64, _ *log.Logger) report.Host {
+		if hj.addr == netip.MustParseAddr("192.0.2.1") || hj.addr == netip.MustParseAddr("192.0.2.2") {
+			wave1Workers.Add(1)
+			<-releaseWave1
+		}
+		return report.Host{IP: hj.addr.String(), Services: []report.Service{}, Findings: []report.Finding{}}
+	}
+
+	go func() {
+		<-wave2Done
+		// Keep wave 1 workers busy so hostWork blocks after wave 2 SYN finishes
+		// and multiple progress ticks fire during the blocked dispatch.
+		time.Sleep(150 * time.Millisecond)
+		close(releaseWave1)
+	}()
+
+	var (
+		mu       sync.Mutex
+		progress []int
+	)
+	f := &fakePoster{}
+	f.onPost = func(_ context.Context, event string, body any) (*report.Reply, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		f.events = append(f.events, event)
+		switch b := body.(type) {
+		case report.Progress:
+			progress = append(progress, b.Progress)
+		case report.HostsBatch:
+			f.hosts = append(f.hosts, b.Hosts...)
+		case report.Finish:
+			f.finish = b
+		}
+		return &report.Reply{}, nil
+	}
+
+	j := testJob("80,443")
+	j.Targets = []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"}
+	j.Policy.PingICMP = false
+	j.Policy.PingTCP = false
+	j.Policy.AssumeUp = true
+	j.Policy.MaxHosts = 2
+
+	fin := RunWithRules(context.Background(), j, rules.Default(), f, log.New(io.Discard, "", 0))
+	if fin.Status != report.StatusCompleted {
+		t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+	}
+	if len(f.hosts) != 4 {
+		t.Fatalf("hosts len = %d, want 4", len(f.hosts))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(progress) < 3 {
+		t.Fatalf("expected multiple progress updates, got %v", progress)
+	}
+	for i := 1; i < len(progress); i++ {
+		if progress[i] < progress[i-1] {
+			t.Fatalf("progress dipped backwards at index %d: %v", i, progress)
+		}
+	}
+}
+
+func TestDiscoveryChunkSize(t *testing.T) {
+	orig := DiscoveryChunk
+	t.Cleanup(func() { DiscoveryChunk = orig })
+
+	DiscoveryChunk = defaultDiscoveryChunk
+	if got := discoveryChunkSize(254); got != 256 {
+		t.Fatalf("discoveryChunkSize(254) = %d, want 256", got)
+	}
+	if got := discoveryChunkSize(1024); got != 256 {
+		t.Fatalf("discoveryChunkSize(1024) = %d, want 256", got)
+	}
+	if got := discoveryChunkSize(65534); got != largeDiscoveryChunk {
+		t.Fatalf("discoveryChunkSize(65534) = %d, want %d", got, largeDiscoveryChunk)
+	}
+
+	// Explicit test/caller override of DiscoveryChunk must be honoured.
+	DiscoveryChunk = 64
+	if got := discoveryChunkSize(65534); got != 64 {
+		t.Fatalf("discoveryChunkSize with override 64 = %d, want 64", got)
+	}
+}
+
+func TestRunDiscoveryRawSYNPolicyAndFallback(t *testing.T) {
+	t.Run("SafeMode false enables RawSYN and OnRawSYNUnavailable disables subsequent chunks", func(t *testing.T) {
+		origChunk := DiscoveryChunk
+		origSweep := discoverySweepFn
+		t.Cleanup(func() {
+			DiscoveryChunk = origChunk
+			discoverySweepFn = origSweep
+		})
+		DiscoveryChunk = 1
+
+		var rawSYNSeen []bool
+		discoverySweepFn = func(_ context.Context, _ []netip.Addr, opts discovery.Options) map[netip.Addr]*discovery.Alive {
+			rawSYNSeen = append(rawSYNSeen, opts.RawSYN)
+			if len(rawSYNSeen) == 1 && opts.OnRawSYNUnavailable != nil {
+				opts.OnRawSYNUnavailable()
+				opts.OnRawSYNUnavailable() // repeated call must stay one-shot
+			}
+			return map[netip.Addr]*discovery.Alive{}
+		}
+
+		j := testJob("80")
+		j.Targets = []string{"192.0.2.10", "192.0.2.11"}
+		j.Policy.PingICMP = false
+		j.Policy.PingTCP = true
+		j.Policy.AssumeUp = false
+		j.Policy.SafeMode = false
+
+		f := &fakePoster{}
+		var logBuf bytes.Buffer
+		fin := RunWithRules(context.Background(), j, rules.Default(), f, log.New(&logBuf, "", 0))
+		if fin.Status != report.StatusCompleted {
+			t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+		}
+		if len(rawSYNSeen) != 2 || !rawSYNSeen[0] || rawSYNSeen[1] {
+			t.Fatalf("RawSYN across chunks = %v, want [true false]", rawSYNSeen)
+		}
+		if got := strings.Count(logBuf.String(), "raw SYN host discovery unavailable"); got != 1 {
+			t.Fatalf("raw SYN discovery fallback warning count = %d, want 1 (logs: %q)", got, logBuf.String())
+		}
+	})
+
+	t.Run("SafeMode true disables RawSYN", func(t *testing.T) {
+		origSweep := discoverySweepFn
+		t.Cleanup(func() { discoverySweepFn = origSweep })
+
+		var rawSYNSeen []bool
+		discoverySweepFn = func(_ context.Context, _ []netip.Addr, opts discovery.Options) map[netip.Addr]*discovery.Alive {
+			rawSYNSeen = append(rawSYNSeen, opts.RawSYN)
+			return map[netip.Addr]*discovery.Alive{}
+		}
+
+		j := testJob("80")
+		j.Targets = []string{"192.0.2.10"}
+		j.Policy.PingICMP = false
+		j.Policy.PingTCP = true
+		j.Policy.AssumeUp = false
+		j.Policy.SafeMode = true
+
+		f := &fakePoster{}
+		fin := RunWithRules(context.Background(), j, rules.Default(), f, log.New(io.Discard, "", 0))
+		if fin.Status != report.StatusCompleted {
+			t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+		}
+		if len(rawSYNSeen) != 1 || rawSYNSeen[0] {
+			t.Fatalf("RawSYN with SafeMode=true = %v, want [false]", rawSYNSeen)
+		}
+	})
+}
+
+func TestResolveHostnamePrefersDiscoveredNamesBeforePTR(t *testing.T) {
+	orig := reverseNameFn
+	t.Cleanup(func() { reverseNameFn = orig })
+
+	var ptrCalls int
+	reverseNameFn = func(_ context.Context, _ netip.Addr) string {
+		ptrCalls++
+		return "ptr.example"
+	}
+	ip := netip.MustParseAddr("10.1.0.5")
+
+	if got := resolveHostname(context.Background(), ip, "target.example", &fingerprint.HostInfo{DNSName: "dns.example"}); got != "target.example" || ptrCalls != 0 {
+		t.Fatalf("existing hostname: got %q (ptrCalls=%d), want target.example (0)", got, ptrCalls)
+	}
+	if got := resolveHostname(context.Background(), ip, "", &fingerprint.HostInfo{DNSName: "dns.example", NetBIOSName: "NBHOST"}); got != "dns.example" || ptrCalls != 0 {
+		t.Fatalf("DNSName: got %q (ptrCalls=%d), want dns.example (0)", got, ptrCalls)
+	}
+	if got := resolveHostname(context.Background(), ip, "", &fingerprint.HostInfo{NetBIOSName: "NBHOST"}); got != "nbhost" || ptrCalls != 0 {
+		t.Fatalf("NetBIOSName: got %q (ptrCalls=%d), want nbhost (0)", got, ptrCalls)
+	}
+	if got := resolveHostname(context.Background(), ip, "", &fingerprint.HostInfo{}); got != "ptr.example" || ptrCalls != 1 {
+		t.Fatalf("PTR fallback: got %q (ptrCalls=%d), want ptr.example (1)", got, ptrCalls)
+	}
+	if got := resolveHostname(context.Background(), ip, "", nil); got != "ptr.example" || ptrCalls != 2 {
+		t.Fatalf("nil info PTR fallback: got %q (ptrCalls=%d), want ptr.example (2)", got, ptrCalls)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := resolveHostname(canceledCtx, ip, "", nil); got != "" || ptrCalls != 2 {
+		t.Fatalf("canceled ctx: got %q (ptrCalls=%d), want empty (2)", got, ptrCalls)
+	}
+}
+
+func TestDiscoveryPortsForAndEffectiveScanRate(t *testing.T) {
+	pack := rules.Default()
+	small := discoveryPortsFor(pack, 254)
+	large := discoveryPortsFor(pack, 2048)
+	if len(small) != 18 {
+		t.Fatalf("small subnet discovery ports = %d (%v), want 18", len(small), small)
+	}
+	if len(large) != 6 {
+		t.Fatalf("large subnet discovery ports = %d (%v), want 6", len(large), large)
+	}
+
+	origCT := conntrackSafeRateFn
+	t.Cleanup(func() { conntrackSafeRateFn = origCT })
+
+	conntrackSafeRateFn = func() (int, int, int, bool) { return 1310, 262144, 120, true }
+	var buf bytes.Buffer
+	l := log.New(&buf, "", 0)
+
+	// Within headroom: unchanged, no warning.
+	if got := effectiveScanRate(1000, 65534, 6, l, 1); got != 1000 || buf.Len() != 0 {
+		t.Fatalf("within headroom: got %d (log=%q), want 1000 (empty)", got, buf.String())
+	}
+	// Small scan above headroom (estProbes <= safePPS*10): not clamped.
+	if got := effectiveScanRate(5000, 1, 200, l, 2); got != 5000 || buf.Len() != 0 {
+		t.Fatalf("small scan: got %d (log=%q), want 5000 (empty)", got, buf.String())
+	}
+	// Large subnet above headroom: clamped + logged.
+	if got := effectiveScanRate(3000, 65534, 6, l, 3); got != 1310 || !strings.Contains(buf.String(), "clamping rate from 3000 to 1310 pps") {
+		t.Fatalf("large subnet clamp: got %d (log=%q), want 1310 with warning", got, buf.String())
+	}
+	// Single-host all-ports scan above headroom: clamped + logged.
+	buf.Reset()
+	if got := effectiveScanRate(3000, 1, 65535, l, 4); got != 1310 || !strings.Contains(buf.String(), "clamping rate from 3000 to 1310 pps") {
+		t.Fatalf("all-ports clamp: got %d (log=%q), want 1310 with warning", got, buf.String())
+	}
+	// Conntrack unavailable: untouched.
+	buf.Reset()
+	conntrackSafeRateFn = func() (int, int, int, bool) { return 0, 0, 0, false }
+	if got := effectiveScanRate(3000, 65534, 6, l, 5); got != 3000 || buf.Len() != 0 {
+		t.Fatalf("unavailable conntrack: got %d (log=%q), want 3000 (empty)", got, buf.String())
 	}
 }

@@ -32,16 +32,61 @@ type Poster interface {
 	Post(ctx context.Context, event string, body any) (*report.Reply, error)
 }
 
+const (
+	defaultDiscoveryChunk = 256
+	largeDiscoveryChunk   = 2048
+	largeSubnetThreshold  = 1024
+)
+
 // Tunables (variables so tests can shorten them).
 var (
 	BatchSize          = 25
 	FlushEvery         = 10 * time.Second
 	ProgressEvery      = 10 * time.Second
-	DiscoveryChunk     = 256
+	DiscoveryChunk     = defaultDiscoveryChunk
 	PerHostServices    = 8
-	DiscoveryTimeout   = 2 * time.Second
-	CancelFlushTimeout = 15 * time.Second
+	DiscoveryTimeout    = 2 * time.Second
+	CancelFlushTimeout  = 15 * time.Second
+	discoverySweepFn    = discovery.Sweep
+	reverseNameFn       = discovery.ReverseName
+	conntrackSafeRateFn = netutil.ConntrackSafeRate
 )
+
+func discoveryChunkSize(total int) int {
+	if DiscoveryChunk != defaultDiscoveryChunk {
+		return max(DiscoveryChunk, 1)
+	}
+	if total > largeSubnetThreshold {
+		return largeDiscoveryChunk
+	}
+	return defaultDiscoveryChunk
+}
+
+func discoveryPortsFor(pack *rules.Pack, total int) []int {
+	if total > largeSubnetThreshold {
+		return ports.DiscoveryTCPLargeFrom(pack)
+	}
+	return ports.DiscoveryTCPFrom(pack)
+}
+
+func effectiveScanRate(policyRate, totalHosts, probesPerHost int, logger *log.Logger, runID int64) int {
+	if policyRate <= 0 {
+		return policyRate
+	}
+	safePPS, ctMax, ctSynS, ok := conntrackSafeRateFn()
+	if !ok || policyRate <= safePPS {
+		return policyRate
+	}
+	estProbes := totalHosts * max(probesPerHost, 1)
+	if totalHosts <= largeSubnetThreshold && estProbes <= safePPS*10 {
+		return policyRate
+	}
+	if logger != nil {
+		logger.Printf("run %d: clamping rate from %d to %d pps to stay within local nf_conntrack headroom (%d max, %ds syn_sent timeout)",
+			runID, policyRate, safePPS, ctMax, ctSynS)
+	}
+	return safePPS
+}
 
 // ErrCanceled is returned when the user stopped the run.
 var ErrCanceled = errors.New("canceled by the user")
@@ -138,8 +183,14 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 	}
 	logger.Printf("run %d: %d target addresses, %d ports per host", j.RunID, len(addrs), len(portList))
 
-	lim := netutil.NewLimiter(j.Policy.Rate)
-	dialer := &netutil.Dialer{Limiter: lim, Timeout: time.Duration(j.Policy.ConnectTimeoutMs) * time.Millisecond}
+	discPorts := discoveryPortsFor(pack, len(addrs))
+	if len(addrs) > largeSubnetThreshold && j.Policy.PingTCP {
+		logger.Printf("run %d: large subnet (%d hosts), using %d TCP discovery ports", j.RunID, len(addrs), len(discPorts))
+	}
+	rate := effectiveScanRate(j.Policy.Rate, len(addrs), max(len(portList), len(discPorts)), logger, j.RunID)
+	lim := netutil.NewLimiter(rate)
+	hostLim := netutil.NewHostLimiter(perHostRate(j.Policy))
+	dialer := &netutil.Dialer{Limiter: lim, HostLimiter: hostLim, Timeout: time.Duration(j.Policy.ConnectTimeoutMs) * time.Millisecond}
 	fpOpts := fingerprint.Options{
 		Dialer: dialer, ReadTimeout: time.Duration(j.Policy.ReadTimeoutMs) * time.Millisecond,
 		Active: j.Policy.ActiveChecks, Safe: j.Policy.SafeMode, SNMPCommunities: j.Policy.SNMPCommunities,
@@ -175,39 +226,59 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 		go func() {
 			defer wg.Done()
 			for hj := range hostWork {
-				h, ok := func() (res report.Host, ok bool) {
-					defer func() {
-						if r := recover(); r != nil {
-							logger.Printf("panic scanning %s: %v", hj.addr, r)
-							ok = false
-						}
-					}()
-					if local[hj.addr] {
-						logger.Printf("%s is the scanner itself: discovered, not assessed", hj.addr)
-						return scannerItself(hj), true
+				func() {
+					released := false
+					if hj.preScanned {
+						defer func() {
+							if !released {
+								st.probed.Add(-int64(len(portList)))
+							}
+						}()
 					}
-					var probed atomic.Int64
-					stop := trackProbes(&probed, &st.probed)
-					defer stop()
-					return scanHostFn(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed, logger), true
-				}()
-				if ctx.Err() != nil {
-					continue
-				}
-				if !ok {
+					h, ok := func() (res report.Host, ok bool) {
+						defer func() {
+							if r := recover(); r != nil {
+								logger.Printf("panic scanning %s: %v", hj.addr, r)
+								ok = false
+							}
+						}()
+						if local[hj.addr] {
+							logger.Printf("%s is the scanner itself: discovered, not assessed", hj.addr)
+							return scannerItself(hj), true
+						}
+						var probed atomic.Int64
+						if !hj.preScanned {
+							stop := trackProbes(&probed, &st.probed)
+							defer stop(0)
+						}
+						return scanHostFn(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed, logger), true
+					}()
+					if ctx.Err() != nil {
+						return
+					}
+					if !ok {
+						st.mu.Lock()
+						st.done++
+						if hj.preScanned {
+							st.probed.Add(-int64(len(portList)))
+							released = true
+						}
+						st.mu.Unlock()
+						return
+					}
 					st.mu.Lock()
 					st.done++
+					if hj.preScanned {
+						st.probed.Add(-int64(len(portList)))
+						released = true
+					}
+					st.pending = append(st.pending, h)
+					full := len(st.pending) >= BatchSize
 					st.mu.Unlock()
-					continue
-				}
-				st.mu.Lock()
-				st.done++
-				st.pending = append(st.pending, h)
-				full := len(st.pending) >= BatchSize
-				st.mu.Unlock()
-				if full {
-					_ = flush(ctx, st, client, cancel, logger, false)
-				}
+					if full {
+						_ = flush(ctx, st, client, cancel, logger, false)
+					}
+				}()
 			}
 		}()
 	}
@@ -216,14 +287,29 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 	st.mu.Lock()
 	st.phase = "discovery"
 	st.mu.Unlock()
-	discOpts := discovery.Options{ICMP: j.Policy.PingICMP, TCP: j.Policy.PingTCP, Ports: ports.DiscoveryTCPFrom(pack),
-		Timeout: DiscoveryTimeout, Workers: 64, Dialer: dialer}
+	synEnabled := len(portList) > 0 && !j.Policy.SafeMode
+	discOpts := discovery.Options{
+		ICMP:    j.Policy.PingICMP,
+		TCP:     j.Policy.PingTCP,
+		RawSYN:  !j.Policy.SafeMode,
+		Ports:   discPorts,
+		Timeout: DiscoveryTimeout,
+		Workers: 64,
+		Dialer:  dialer,
+	}
+	discOpts.OnRawSYNUnavailable = func() {
+		if discOpts.RawSYN {
+			discOpts.RawSYN = false
+			logger.Printf("run %d: raw SYN host discovery unavailable (check CAP_NET_RAW / SELinux), falling back to TCP connect", j.RunID)
+		}
+	}
+	chunkSize := discoveryChunkSize(len(addrs))
 loop:
-	for i := 0; i < len(addrs); i += DiscoveryChunk {
+	for i := 0; i < len(addrs); i += chunkSize {
 		if ctx.Err() != nil {
 			break
 		}
-		end := i + DiscoveryChunk
+		end := i + chunkSize
 		if end > len(addrs) {
 			end = len(addrs)
 		}
@@ -231,7 +317,7 @@ loop:
 		var alive map[netip.Addr]*discovery.Alive
 		if j.Policy.AssumeUp {
 			alive = map[netip.Addr]*discovery.Alive{}
-			found := discovery.Sweep(ctx, chunk, discOpts)
+			found := discoverySweepFn(ctx, chunk, discOpts)
 			for _, a := range chunk {
 				if f, ok := found[a]; ok {
 					alive[a] = f
@@ -240,7 +326,7 @@ loop:
 				}
 			}
 		} else {
-			alive = discovery.Sweep(ctx, chunk, discOpts)
+			alive = discoverySweepFn(ctx, chunk, discOpts)
 		}
 		if ctx.Err() != nil {
 			break
@@ -256,11 +342,99 @@ loop:
 			ordered = append(ordered, a)
 		}
 		sort.Slice(ordered, func(x, y int) bool { return ordered[x].Less(ordered[y]) })
+
+		dispatchConnect := func(list []netip.Addr) bool {
+			for _, a := range list {
+				select {
+				case <-ctx.Done():
+					return false
+				case hostWork <- hostJob{addr: a, alive: alive[a], mac: macs[a], name: names[a]}:
+				}
+			}
+			return true
+		}
+
+		var remote []netip.Addr
 		for _, a := range ordered {
-			select {
-			case <-ctx.Done():
+			if local[a] || a.IsLoopback() || a.Zone() != "" {
+				select {
+				case <-ctx.Done():
+					break loop
+				case hostWork <- hostJob{addr: a, alive: alive[a], mac: macs[a], name: names[a]}:
+				}
+				continue
+			}
+			remote = append(remote, a)
+		}
+
+		if synEnabled && len(remote) > 0 {
+			for w := 0; w < len(remote); w += maxHosts {
+				if ctx.Err() != nil {
+					break loop
+				}
+				wEnd := min(w+maxHosts, len(remote))
+				batch := remote[w:wEnd]
+				var batchProbed atomic.Int64
+				stop := trackProbes(&batchProbed, &st.probed)
+				synOpen, err := synSweepFn(ctx, batch, portList, portscan.SYNOptions{
+					Limiter:     lim,
+					HostLimiter: hostLim,
+					Probed:      &batchProbed,
+				})
+				if err != nil {
+					stop(0)
+					if errors.Is(err, portscan.ErrSYNUnavailable) {
+						synEnabled = false
+						logger.Printf("run %d: raw SYN port scan unavailable (check CAP_NET_RAW / SELinux), falling back to TCP connect", j.RunID)
+						if !dispatchConnect(remote[w:]) {
+							break loop
+						}
+						break
+					}
+					if ctx.Err() != nil {
+						break loop
+					}
+					if !dispatchConnect(batch) {
+						break loop
+					}
+					continue
+				}
+				if ctx.Err() != nil {
+					stop(0)
+					break loop
+				}
+				// Atomically replace tracked batch probes with the full batch credit
+				// so st.probed never dips backwards while hostWork waits on busy workers.
+				stop(int64(len(batch) * len(portList)))
+				dispatched := 0
+				for _, a := range batch {
+					if ctx.Err() != nil {
+						st.probed.Add(-int64((len(batch) - dispatched) * len(portList)))
+						break loop
+					}
+					openPorts := synOpen[a]
+					if len(openPorts) == 0 {
+						openPorts = synOpen[a.Unmap()]
+					}
+					select {
+					case <-ctx.Done():
+						st.probed.Add(-int64((len(batch) - dispatched) * len(portList)))
+						break loop
+					case hostWork <- hostJob{
+						addr:       a,
+						alive:      alive[a],
+						mac:        macs[a],
+						name:       names[a],
+						preScanned: true,
+						openPorts:  openPorts,
+					}:
+						dispatched++
+					}
+				}
+			}
+		} else if len(remote) > 0 {
+			if !dispatchConnect(remote) {
 				break loop
-			case hostWork <- hostJob{addr: a, alive: alive[a], mac: macs[a], name: names[a]}:
 			}
 		}
 	}
@@ -295,10 +469,22 @@ loop:
 }
 
 type hostJob struct {
-	addr  netip.Addr
-	alive *discovery.Alive
-	mac   string
-	name  string
+	addr       netip.Addr
+	alive      *discovery.Alive
+	mac        string
+	name       string
+	preScanned bool
+	openPorts  []int
+}
+
+func perHostRate(p job.Policy) int {
+	if p.Rate <= 0 {
+		return 0
+	}
+	if p.SafeMode {
+		return min(p.Rate, 50)
+	}
+	return min(p.Rate, max(250, p.Rate/4))
 }
 
 func scanPorts(p job.Policy, pack *rules.Pack) ([]int, error) {
@@ -322,6 +508,9 @@ var localAddrs = netutil.LocalAddrs
 // scanHostFn: host scanner function (a variable for the tests).
 var scanHostFn = scanHost
 
+// synSweepFn: raw TCP SYN batch sweeper (a variable for the tests).
+var synSweepFn = portscan.SYNSweep
+
 // scannerItself reports the machine the scanner runs on without scanning
 // it: from inside, its traffic does not cross its own firewall.
 func scannerItself(hj hostJob) report.Host {
@@ -337,9 +526,11 @@ const (
 	LargeScanWorkers = 256
 )
 
-// trackProbes adds the probes of a host to the scan total while it runs and
-// takes them out when the host is done (it is counted as done then).
-func trackProbes(host, total *atomic.Int64) func() {
+// trackProbes adds the probes of a host or wave to the scan total while it
+// runs; calling the returned stop(credit) replaces the tracked probes with
+// credit in a single atomic step (0 when done, or batch probes when handing off
+// to workers).
+func trackProbes(host, total *atomic.Int64) func(credit int64) {
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	var last int64
@@ -358,10 +549,10 @@ func trackProbes(host, total *atomic.Int64) func() {
 			}
 		}
 	}()
-	return func() {
+	return func(credit int64) {
 		close(done)
 		<-finished
-		total.Add(-last)
+		total.Add(credit - last)
 	}
 }
 
@@ -380,13 +571,15 @@ func scanHost(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *
 	info := &fingerprint.HostInfo{}
 
 	var open []int
-	if len(portList) > 0 && hctx.Err() == nil {
+	if hj.preScanned {
+		open = append([]int(nil), hj.openPorts...)
+	} else if len(portList) > 0 && hctx.Err() == nil {
 		workers := p.MaxChecksPerHost
 		if len(portList) >= LargeScanPorts && !p.SafeMode {
 			workers = max(workers, LargeScanWorkers)
 		}
 		open = portscan.TCPAdaptive(hctx, hj.addr, portList, portscan.TCPOptions{
-			Workers: workers, Dialer: d, MaxTimeout: d.Timeout, Seed: hj.alive.OpenPorts, Probed: probed,
+			Workers: workers, Dialer: d, MaxTimeout: d.Timeout, Seed: hj.alive.OpenPorts, SeedRTT: hj.alive.RTT, Probed: probed,
 		})
 	}
 	if p.PortScope == job.ScopeNone {
@@ -460,20 +653,28 @@ func scanHost(ctx context.Context, hj hostJob, portList []int, p job.Policy, d *
 		}
 	}
 
-	if h.Hostname == "" && hctx.Err() == nil {
-		h.Hostname = discovery.ReverseName(hctx, hj.addr)
-	}
-	if h.Hostname == "" {
-		switch {
-		case info.DNSName != "":
-			h.Hostname = info.DNSName
-		case info.NetBIOSName != "":
-			h.Hostname = strings.ToLower(info.NetBIOSName)
-		}
-	}
+	h.Hostname = resolveHostname(hctx, hj.addr, h.Hostname, info)
 	g := fingerprint.GuessOSWithRules(hostFO.Rules, info, h.Services, hj.alive.TTL)
 	h.OS, h.OSFamily, h.OSConfidence, h.DeviceType = g.Name, g.Family, g.Confidence, g.DeviceType
 	return h
+}
+
+func resolveHostname(ctx context.Context, addr netip.Addr, current string, info *fingerprint.HostInfo) string {
+	if current != "" {
+		return current
+	}
+	if info != nil {
+		if info.DNSName != "" {
+			return info.DNSName
+		}
+		if info.NetBIOSName != "" {
+			return strings.ToLower(info.NetBIOSName)
+		}
+	}
+	if ctx.Err() == nil {
+		return reverseNameFn(ctx, addr)
+	}
+	return ""
 }
 
 func mergeInfo(dst, src *fingerprint.HostInfo) {

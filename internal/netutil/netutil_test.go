@@ -110,6 +110,180 @@ func TestLimiterCancelWhileWaiting(t *testing.T) {
 	}
 }
 
+func TestHostLimiterUnlimited(t *testing.T) {
+	ctx := context.Background()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	ip := netip.MustParseAddr("10.0.0.1")
+
+	var nilHL *HostLimiter
+	if err := nilHL.Wait(ctx, ip); err != nil {
+		t.Fatalf("nil HostLimiter Wait(live): %v", err)
+	}
+	if !errors.Is(nilHL.Wait(canceled, ip), context.Canceled) {
+		t.Fatalf("nil HostLimiter Wait(canceled) expected context.Canceled")
+	}
+
+	var zeroHL HostLimiter
+	if err := zeroHL.Wait(ctx, ip); err != nil {
+		t.Fatalf("zero HostLimiter Wait(live): %v", err)
+	}
+	if !errors.Is(zeroHL.Wait(canceled, ip), context.Canceled) {
+		t.Fatalf("zero HostLimiter Wait(canceled) expected context.Canceled")
+	}
+
+	for _, rate := range []int{0, -1, -100} {
+		hl := NewHostLimiter(rate)
+		for i := 0; i < 5; i++ {
+			if err := hl.Wait(ctx, ip); err != nil {
+				t.Fatalf("rate=%d Wait(live): %v", rate, err)
+			}
+		}
+		if !errors.Is(hl.Wait(canceled, ip), context.Canceled) {
+			t.Fatalf("rate=%d Wait(canceled) expected context.Canceled", rate)
+		}
+	}
+}
+
+func TestHostLimiterIndependentPerIP(t *testing.T) {
+	hl := NewHostLimiter(20) // 50ms interval per host
+	ctx := context.Background()
+	ip1 := netip.MustParseAddr("10.0.0.1")
+	ip2 := netip.MustParseAddr("10.0.0.2")
+	ip1Mapped := netip.MustParseAddr("::ffff:10.0.0.1")
+
+	// First call to ip1 consumes its immediate token.
+	if err := hl.Wait(ctx, ip1); err != nil {
+		t.Fatalf("ip1 first Wait: %v", err)
+	}
+
+	// Call to ip2 must NOT be blocked by ip1's rate limit.
+	start := time.Now()
+	if err := hl.Wait(ctx, ip2); err != nil {
+		t.Fatalf("ip2 first Wait: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 25*time.Millisecond {
+		t.Fatalf("ip2 Wait blocked by ip1: took %v", elapsed)
+	}
+
+	// Second call to ip1 must wait ~50ms.
+	start = time.Now()
+	if err := hl.Wait(ctx, ip1); err != nil {
+		t.Fatalf("ip1 second Wait: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 35*time.Millisecond {
+		t.Fatalf("expected >= 35ms spacing for same IP, got %v", elapsed)
+	}
+
+	// IPv4-mapped IPv6 address must share the same limiter as IPv4 (via Unmap).
+	start = time.Now()
+	if err := hl.Wait(ctx, ip1Mapped); err != nil {
+		t.Fatalf("ip1Mapped Wait: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 35*time.Millisecond {
+		t.Fatalf("expected >= 35ms spacing for mapped IPv4, got %v", elapsed)
+	}
+
+	// Context cancellation during wait returns promptly.
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer cancel()
+	if err := hl.Wait(cctx, ip1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait with short deadline: got %v, want DeadlineExceeded", err)
+	}
+
+	// Concurrent Wait calls across distinct and shared IPs must be race-free.
+	hlConc := NewHostLimiter(1000)
+	var wg sync.WaitGroup
+	ips := []netip.Addr{
+		netip.MustParseAddr("10.0.1.1"),
+		netip.MustParseAddr("10.0.1.2"),
+		netip.MustParseAddr("::ffff:10.0.1.1"),
+		netip.MustParseAddr("2001:db8::1"),
+	}
+	errs := make(chan error, len(ips)*4)
+	for _, addr := range ips {
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(target netip.Addr) {
+				defer wg.Done()
+				if err := hlConc.Wait(ctx, target); err != nil {
+					errs <- err
+				}
+			}(addr)
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent HostLimiter.Wait failed: %v", err)
+	}
+}
+
+func TestDialerHostLimiterDoesNotPolluteRTT(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	tcpAP := netip.MustParseAddrPort(ln.Addr().String())
+	udpAP := netip.MustParseAddrPort(pc.LocalAddr().String())
+	d := &Dialer{
+		HostLimiter: NewHostLimiter(20), // 50ms per-host interval
+		Timeout:     time.Second,
+	}
+
+	// Prime the per-host limiter for 127.0.0.1.
+	c, err := d.Dial(context.Background(), tcpAP.Addr(), int(tcpAP.Port()))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	_ = c.Close()
+
+	// DialTimed must wait ~50ms in HostLimiter, but RTT must exclude that wait.
+	wallStart := time.Now()
+	c2, rtt, err := d.DialTimed(context.Background(), tcpAP.Addr(), int(tcpAP.Port()), time.Second)
+	wall := time.Since(wallStart)
+	if err != nil {
+		t.Fatalf("DialTimed: %v", err)
+	}
+	_ = c2.Close()
+
+	if wall < 35*time.Millisecond {
+		t.Fatalf("expected HostLimiter wait in wall time, got %v", wall)
+	}
+	if rtt >= 30*time.Millisecond {
+		t.Fatalf("DialTimed RTT included HostLimiter wait: rtt=%v wall=%v", rtt, wall)
+	}
+
+	// DialUDP to the same IP must also honor HostLimiter.
+	udpStart := time.Now()
+	uc, err := d.DialUDP(context.Background(), udpAP.Addr(), int(udpAP.Port()))
+	udpWall := time.Since(udpStart)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	_ = uc.Close()
+	if udpWall < 35*time.Millisecond {
+		t.Fatalf("expected HostLimiter wait in DialUDP wall time, got %v", udpWall)
+	}
+}
+
 func TestDialerDialAndDialTimed(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

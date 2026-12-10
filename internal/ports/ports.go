@@ -86,6 +86,12 @@ func DiscoveryTCPFrom(p *rules.Pack) []int {
 	return packOrDefault(p).DiscoveryTCPPorts()
 }
 
+// DiscoveryTCPLargeFrom returns the large-subnet TCP discovery ports from p
+// (falling back to DiscoveryTCPFrom when not configured).
+func DiscoveryTCPLargeFrom(p *rules.Pack) []int {
+	return packOrDefault(p).DiscoveryTCPLargePorts()
+}
+
 // UDPFrom returns the UDP probe ports from p
 // (falling back to rules.Default() when p is nil).
 func UDPFrom(p *rules.Pack) []int {

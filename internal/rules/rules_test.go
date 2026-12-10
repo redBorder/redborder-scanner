@@ -80,11 +80,14 @@ func TestDefaultPack(t *testing.T) {
 	if !reflect.DeepEqual(p.Ports.UDP, wantUDP) {
 		t.Fatalf("UDP ports = %v, want %v", p.Ports.UDP, wantUDP)
 	}
-	if len(p.Ports.DiscoveryTCP) != 19 || p.Ports.DiscoveryTCP[0] != 80 || p.Ports.DiscoveryTCP[1] != 443 {
+	if len(p.Ports.DiscoveryTCP) != 18 || p.Ports.DiscoveryTCP[0] != 80 || p.Ports.DiscoveryTCP[1] != 443 {
 		t.Fatalf("unexpected DiscoveryTCP: %v", p.Ports.DiscoveryTCP)
 	}
 	if len(p.Ports.TLSPorts) != 22 || !p.IsTLSPort(443) || !p.IsTLSPort(4911) || !p.IsTLSPort(10250) {
 		t.Fatalf("unexpected TLSPorts count=%d", len(p.Ports.TLSPorts))
+	}
+	if len(p.Ports.HTTPPorts) != 22 || !p.IsHTTPPort(80) || !p.IsHTTPPort(8080) || !p.IsHTTPPort(9200) || p.IsHTTPPort(22) || p.IsHTTPPort(443) {
+		t.Fatalf("unexpected HTTPPorts count=%d", len(p.Ports.HTTPPorts))
 	}
 	if p.WellKnownName(22) != "ssh" || p.WellKnownName(47808) != "bacnet" || p.WellKnownName(5007) != "melsec" {
 		t.Fatalf("unexpected well-known names")
@@ -468,6 +471,22 @@ ports:
 			wantErr: "port",
 		},
 		{
+			name: "invalid-http-port-zero",
+			content: `
+ports:
+  http_ports: [0]
+`,
+			wantErr: "port",
+		},
+		{
+			name: "invalid-add-http-port-high",
+			content: `
+ports:
+  add_http_ports: [65536]
+`,
+			wantErr: "port",
+		},
+		{
 			name: "invalid-ot-port-empty-name",
 			content: `
 ports:
@@ -752,6 +771,95 @@ os:
 		if p.OS.HintRules[i].Name != want {
 			t.Fatalf("HintRules[%d].Name = %q, want %q", i, p.OS.HintRules[i].Name, want)
 		}
+	}
+}
+
+func TestHTTPPortsReplaceAndAppend(t *testing.T) {
+	// Append preserves default http_ports and adds new ports.
+	appendDir := t.TempDir()
+	mustWrite(t, filepath.Join(appendDir, "append.yaml"), `
+ports:
+  add_http_ports: [18080, 18081]
+`)
+	p, err := rules.LoadDirs(rules.DefaultDir(), appendDir)
+	if err != nil {
+		t.Fatalf("LoadDirs append failed: %v", err)
+	}
+	if !p.IsHTTPPort(80) || !p.IsHTTPPort(8080) || !p.IsHTTPPort(18080) || !p.IsHTTPPort(18081) {
+		t.Fatalf("add_http_ports failed: 80=%v 8080=%v 18080=%v 18081=%v",
+			p.IsHTTPPort(80), p.IsHTTPPort(8080), p.IsHTTPPort(18080), p.IsHTTPPort(18081))
+	}
+
+	// Non-empty http_ports replaces defaults, then add_http_ports appends to the replacement.
+	replaceDir := t.TempDir()
+	mustWrite(t, filepath.Join(replaceDir, "replace.yaml"), `
+ports:
+  http_ports: [8082, 8083]
+  add_http_ports: [8084]
+`)
+	p2, err := rules.LoadDirs(rules.DefaultDir(), replaceDir)
+	if err != nil {
+		t.Fatalf("LoadDirs replace failed: %v", err)
+	}
+	if p2.IsHTTPPort(80) || p2.IsHTTPPort(8080) {
+		t.Fatalf("http_ports did not replace defaults: 80=%v 8080=%v", p2.IsHTTPPort(80), p2.IsHTTPPort(8080))
+	}
+	if !p2.IsHTTPPort(8082) || !p2.IsHTTPPort(8083) || !p2.IsHTTPPort(8084) {
+		t.Fatalf("http_ports replace+append mismatch: 8082=%v 8083=%v 8084=%v",
+			p2.IsHTTPPort(8082), p2.IsHTTPPort(8083), p2.IsHTTPPort(8084))
+	}
+}
+
+func TestDiscoveryTCPLargeLoadMergeAndFallback(t *testing.T) {
+	def := rules.Default()
+	wantDef := []int{80, 443, 22, 445, 3389, 8080}
+	if got := def.DiscoveryTCPLargePorts(); !reflect.DeepEqual(got, wantDef) {
+		t.Fatalf("default DiscoveryTCPLargePorts = %v, want %v", got, wantDef)
+	}
+
+	// Extending via add_discovery_tcp_large.
+	addDir := t.TempDir()
+	mustWrite(t, filepath.Join(addDir, "90-ot.yaml"), `
+ports:
+  add_discovery_tcp_large: [502, 102, 80]
+`)
+	pAdd, err := rules.LoadDirs(rules.DefaultDir(), addDir)
+	if err != nil {
+		t.Fatalf("LoadDirs add_discovery_tcp_large: %v", err)
+	}
+	wantAdded := []int{80, 443, 22, 445, 3389, 8080, 502, 102}
+	if got := pAdd.DiscoveryTCPLargePorts(); !reflect.DeepEqual(got, wantAdded) {
+		t.Fatalf("extended DiscoveryTCPLargePorts = %v, want %v", got, wantAdded)
+	}
+
+	// Replacing via discovery_tcp_large.
+	repDir := t.TempDir()
+	mustWrite(t, filepath.Join(repDir, "90-custom.yaml"), `
+ports:
+  discovery_tcp_large: [80, 443]
+`)
+	pRep, err := rules.LoadDirs(rules.DefaultDir(), repDir)
+	if err != nil {
+		t.Fatalf("LoadDirs replace discovery_tcp_large: %v", err)
+	}
+	if got := pRep.DiscoveryTCPLargePorts(); !reflect.DeepEqual(got, []int{80, 443}) {
+		t.Fatalf("replaced DiscoveryTCPLargePorts = %v, want [80 443]", got)
+	}
+
+	// Invalid port rejected.
+	badDir := t.TempDir()
+	mustWrite(t, filepath.Join(badDir, "90-bad.yaml"), `
+ports:
+  discovery_tcp_large: [70000]
+`)
+	if _, err := rules.LoadDirs(rules.DefaultDir(), badDir); err == nil {
+		t.Fatal("expected error for out-of-range discovery_tcp_large port")
+	}
+
+	// Fallback to DiscoveryTCPPorts when DiscoveryTCPLarge is empty.
+	emptyLarge := &rules.Pack{Ports: rules.PortsConfig{DiscoveryTCP: []int{22, 80}}}
+	if got := emptyLarge.DiscoveryTCPLargePorts(); !reflect.DeepEqual(got, []int{22, 80}) {
+		t.Fatalf("fallback DiscoveryTCPLargePorts = %v, want [22 80]", got)
 	}
 }
 

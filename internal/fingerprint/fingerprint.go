@@ -155,6 +155,16 @@ func TCP(ctx context.Context, ip netip.Addr, port int, o Options, info *HostInfo
 		a.tryHTTP()
 		return a.res
 	}
+	if pack.IsHTTPPort(port) {
+		if a.tryHTTP() {
+			return a.res
+		}
+		if a.serverFirst() {
+			return a.res
+		}
+		a.tryTLS()
+		return a.res
+	}
 	if a.serverFirst() {
 		return a.res
 	}

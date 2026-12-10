@@ -136,6 +136,7 @@ func newBuilder() *builder {
 		pack: &Pack{
 			Ports: PortsConfig{
 				TLSPorts:       map[int]bool{},
+				HTTPPorts:      map[int]bool{},
 				WellKnownNames: map[int]string{},
 				OTPorts:        map[int]OTPort{},
 			},
@@ -234,10 +235,14 @@ func (b *builder) mergePorts(pf *portsFile) error {
 		{"add_common", pf.AddCommon},
 		{"discovery_tcp", pf.DiscoveryTCP},
 		{"add_discovery_tcp", pf.AddDiscoveryTCP},
+		{"discovery_tcp_large", pf.DiscoveryTCPLarge},
+		{"add_discovery_tcp_large", pf.AddDiscoveryTCPLarge},
 		{"udp", pf.UDP},
 		{"add_udp", pf.AddUDP},
 		{"tls_ports", pf.TLSPorts},
 		{"add_tls_ports", pf.AddTLSPorts},
+		{"http_ports", pf.HTTPPorts},
+		{"add_http_ports", pf.AddHTTPPorts},
 	} {
 		if err := validatePortSlice(list.name, list.ports); err != nil {
 			return err
@@ -256,6 +261,12 @@ func (b *builder) mergePorts(pf *portsFile) error {
 	if len(pf.AddDiscoveryTCP) > 0 {
 		b.pack.Ports.DiscoveryTCP = dedupInts(append(b.pack.Ports.DiscoveryTCP, pf.AddDiscoveryTCP...))
 	}
+	if len(pf.DiscoveryTCPLarge) > 0 {
+		b.pack.Ports.DiscoveryTCPLarge = dedupInts(pf.DiscoveryTCPLarge)
+	}
+	if len(pf.AddDiscoveryTCPLarge) > 0 {
+		b.pack.Ports.DiscoveryTCPLarge = dedupInts(append(b.pack.Ports.DiscoveryTCPLarge, pf.AddDiscoveryTCPLarge...))
+	}
 	if len(pf.UDP) > 0 {
 		b.pack.Ports.UDP = dedupInts(pf.UDP)
 	}
@@ -270,6 +281,15 @@ func (b *builder) mergePorts(pf *portsFile) error {
 	}
 	for _, p := range pf.AddTLSPorts {
 		b.pack.Ports.TLSPorts[p] = true
+	}
+	if len(pf.HTTPPorts) > 0 {
+		b.pack.Ports.HTTPPorts = make(map[int]bool, len(pf.HTTPPorts))
+		for _, p := range pf.HTTPPorts {
+			b.pack.Ports.HTTPPorts[p] = true
+		}
+	}
+	for _, p := range pf.AddHTTPPorts {
+		b.pack.Ports.HTTPPorts[p] = true
 	}
 	for port, name := range pf.WellKnownNames {
 		if err := validatePort("well_known_names", port); err != nil {

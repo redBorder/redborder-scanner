@@ -1754,3 +1754,78 @@ probes:
 		t.Fatalf("Active=true,Safe=false missing RBS-9950: http=%+v tcp=%+v udp=%+v", hf, tf, uf)
 	}
 }
+
+func TestHTTPFirstPortSkipsServerFirstWait(t *testing.T) {
+	loadHTTPPortPack := func(t *testing.T, port int) *rules.Pack {
+		t.Helper()
+		dir := t.TempDir()
+		content := fmt.Sprintf("ports:\n  add_http_ports: [%d]\n", port)
+		if err := os.WriteFile(filepath.Join(dir, "http-port.yaml"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pack, err := rules.LoadDirs(rules.DefaultDir(), dir)
+		if err != nil {
+			t.Fatalf("rules.LoadDirs: %v", err)
+		}
+		return pack
+	}
+
+	t.Run("http-fast-path", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Server", "nginx/1.24.0")
+			_, _ = w.Write([]byte(`<html><title>Fast</title></html>`))
+		}))
+		defer srv.Close()
+		ip, port := hostPort(t, strings.TrimPrefix(srv.URL, "http://"))
+
+		o := opts()
+		o.ReadTimeout = 3 * time.Second // serverFirst would block 2.5s if called first
+		o.Rules = loadHTTPPortPack(t, port)
+
+		start := time.Now()
+		res := TCP(context.Background(), ip, port, o, &HostInfo{})
+		elapsed := time.Since(start)
+
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("HTTP-first port took %v, want < 500ms (serverFirst wait was not skipped)", elapsed)
+		}
+		if res.Service.Name != "http" || res.Service.Product != "nginx" || res.Service.Version != "1.24.0" {
+			t.Fatalf("unexpected service: %+v", res.Service)
+		}
+		if res.Service.Extra["http_title"] != "Fast" {
+			t.Fatalf("unexpected extra: %+v", res.Service.Extra)
+		}
+	})
+
+	t.Run("server-first-fallback-ssh", func(t *testing.T) {
+		ip, port := serve(t, func(c net.Conn) {
+			_, _ = c.Write([]byte("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3\r\n"))
+			r := bufio.NewReader(c)
+			_, _ = r.ReadString('\n')
+		})
+		o := opts()
+		o.Rules = loadHTTPPortPack(t, port)
+
+		res := TCP(context.Background(), ip, port, o, &HostInfo{})
+		if res.Service.Name != "ssh" || res.Service.Product != "OpenSSH" || res.Service.Version != "8.9p1" {
+			t.Fatalf("SSH fallback on http_port failed: %+v", res.Service)
+		}
+	})
+
+	t.Run("tls-only-fallback", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Server", "nginx/1.22.0")
+		}))
+		defer srv.Close()
+		ip, port := hostPort(t, strings.TrimPrefix(srv.URL, "https://"))
+
+		o := opts()
+		o.ReadTimeout = 300 * time.Millisecond
+		o.Rules = loadHTTPPortPack(t, port)
+
+		res := TCP(context.Background(), ip, port, o, &HostInfo{})
+		if res.Service.TLS == nil || res.Service.Name != "https" || res.Service.Product != "nginx" {
+			t.Fatalf("TLS fallback on http_port failed: svc=%+v tls=%+v", res.Service, res.Service.TLS)
+		}
+	})
+}

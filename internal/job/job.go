@@ -162,6 +162,6 @@ func (p *Policy) applyDefaults() {
 	}
 	p.ConnectTimeoutMs = clamp(p.ConnectTimeoutMs, 1500, 30000)
 	p.ReadTimeoutMs = clamp(p.ReadTimeoutMs, 3000, 60000)
-	p.HostTimeoutS = clamp(p.HostTimeoutS, 300, 3600)
+	p.HostTimeoutS = clamp(p.HostTimeoutS, 0, 3600)
 	p.MaxDurationS = clamp(p.MaxDurationS, 0, 86400)
 }

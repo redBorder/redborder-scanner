@@ -15,12 +15,18 @@ starts every scan and the engine reports the results back to it over HTTPS.
      └──────────────────────────── rb-scanner run (detached) ─────┘
 ```
 
-* **Discovery**: ICMPv4/ICMPv6 echo (raw socket, or unprivileged ping socket)
-  and TCP connect to common ports; MAC address from ARP/NDP neighbour tables,
-  reverse DNS.
-* **Ports**: TCP connect scan (curated ~212 common ports incl. OT, 1-1024, all,
-  or a custom list) and UDP probes (DNS, NTP, SNMP, SSDP, mDNS, memcached,
-  BACnet).
+* **Discovery**: ICMPv4/ICMPv6 echo (raw socket, or unprivileged ping socket;
+  short-circuits TCP probes for ICMP Net/Host Unreachable targets) and TCP ping
+  (stateless raw SYN ping when `CAP_NET_RAW` is available, with automatic
+  parallel connect fallback and always using connect in `safe_mode`, using a
+  lean `discovery_tcp_large` port list on subnets > 1,024 hosts and automatic
+  local `nf_conntrack` rate clamping); MAC address from ARP/NDP neighbour
+  tables, rate-limited reverse DNS fallback.
+* **Ports**: stateless raw TCP SYN scan with host interleaving when
+  `CAP_NET_RAW` is available (falling back automatically to adaptive TCP connect
+  scan, and always using connect scan in `safe_mode`), with per-host rate pacing
+  (curated ~212 common ports incl. OT, 1-1024, all, or a custom list) and UDP
+  probes (DNS, NTP, SNMP, SSDP, mDNS, memcached, BACnet).
 * **Services**: banners and protocol handshakes (SSH, TLS and STARTTLS on
   SMTP/IMAP/POP3/FTP/PostgreSQL, HTTP(S), SMB/NTLM, FTP, SMTP/POP/IMAP,
   MySQL, PostgreSQL, Redis, memcached, MongoDB, VNC, RDP, Docker,
@@ -60,6 +66,8 @@ loaded at runtime from `/etc/rb-scanner/rules.d/*.yaml` (and `*.yml`) in
 lexical order. The RPM installs the base `00-*.yaml` files from `rules/` as
 `%config(noreplace)` so Chef cookbooks can adapt them directly or extend them
 by dropping additional `10-*.yaml` / `99-*.yaml` files without recompiling.
+See [docs/rules.md](docs/rules.md) for the full YAML schema, merge behavior,
+and examples for adding custom checks and probes.
 
 Environment variables `RB_SCANNER_STATE_DIR`, `RB_SCANNER_LOG_DIR`, and
 `RB_SCANNER_RULES_DIR` override the default directories. Because the systemd
@@ -84,7 +92,7 @@ runs jobs as detached child processes instead.
     "service_detection": true, "active_checks": false, "snmp_communities": [],
     "safe_mode": false, "max_hosts": 32, "max_checks_per_host": 64, "rate": 1000,
     "connect_timeout_ms": 1500, "read_timeout_ms": 3000,
-    "host_timeout_s": 300, "max_duration_s": 0
+    "host_timeout_s": 0, "max_duration_s": 0
   }
 }
 ```
@@ -92,7 +100,7 @@ runs jobs as detached child processes instead.
 * `port_scope`: `none` (discovery only), `common`, `well_known` (1-1024 +
   common), `all` or `custom` (`ports`, e.g. `22,80,8000-8100`).
 * `host_timeout_s`: per-host assessment timeout in seconds (optional, default
-  300, max 3600).
+  0 for unlimited, max 3600).
 * `max_duration_s`: overall scan timeout in seconds (optional, default 0 for
   unlimited, max 86400).
 * `active_checks` enables the intrusive checks (anonymous FTP login, default

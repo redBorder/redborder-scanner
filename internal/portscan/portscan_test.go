@@ -318,3 +318,109 @@ func TestProbePortResourceExhausted(t *testing.T) {
 		}
 	})
 }
+
+func TestSeedRTTLowersLANTimeout(t *testing.T) {
+	noSeed := newRTTEstimator(TCPOptions{})
+	if got := noSeed.timeout(); got != 1500*time.Millisecond {
+		t.Fatalf("without seed: timeout = %s, want 1500ms", got)
+	}
+	for i := 0; i < silentProbes; i++ {
+		noSeed.miss()
+	}
+	if got := noSeed.timeout(); got != silentTimeout {
+		t.Fatalf("unseeded silent host: timeout = %s, want %s", got, silentTimeout)
+	}
+
+	lan := newRTTEstimator(TCPOptions{SeedRTT: 2 * time.Millisecond})
+	if got := lan.timeout(); got != MinTimeoutLAN {
+		t.Fatalf("LAN seed (2ms): timeout = %s, want %s", got, MinTimeoutLAN)
+	}
+
+	wan := newRTTEstimator(TCPOptions{SeedRTT: 25 * time.Millisecond})
+	if got := wan.timeout(); got != MinTimeout {
+		t.Fatalf("WAN seed (25ms): timeout = %s, want %s", got, MinTimeout)
+	}
+
+	// Explicit MinTimeout must override the automatic LAN floor.
+	explicit := newRTTEstimator(TCPOptions{
+		SeedRTT:    2 * time.Millisecond,
+		MinTimeout: 300 * time.Millisecond,
+	})
+	if got := explicit.timeout(); got != 300*time.Millisecond {
+		t.Fatalf("explicit MinTimeout with LAN seed: timeout = %s, want 300ms", got)
+	}
+}
+
+func TestTCPAdaptiveSeedRTTSilentFloor(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.1")
+	silentDial := func(ctx context.Context, _ netip.Addr, _ int, timeout time.Duration) (net.Conn, time.Duration, error) {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case <-timer.C:
+			return nil, timeout, context.DeadlineExceeded
+		}
+	}
+
+	var gotLANTimeout time.Duration
+	startLAN := time.Now()
+	tcpAdaptive(context.Background(), ip, []int{80}, TCPOptions{
+		Workers:    1,
+		MaxTimeout: 500 * time.Millisecond,
+		SeedRTT:    2 * time.Millisecond,
+	}, func(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error) {
+		gotLANTimeout = timeout
+		return silentDial(ctx, ip, port, timeout)
+	})
+	elapsedLAN := time.Since(startLAN)
+
+	var gotNoSeedTimeout time.Duration
+	startNoSeed := time.Now()
+	tcpAdaptive(context.Background(), ip, []int{80}, TCPOptions{
+		Workers:    1,
+		MaxTimeout: 500 * time.Millisecond,
+	}, func(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error) {
+		gotNoSeedTimeout = timeout
+		return silentDial(ctx, ip, port, timeout)
+	})
+	elapsedNoSeed := time.Since(startNoSeed)
+
+	if gotLANTimeout != MinTimeoutLAN {
+		t.Fatalf("LAN seeded timeout = %s, want %s", gotLANTimeout, MinTimeoutLAN)
+	}
+	if gotNoSeedTimeout != 500*time.Millisecond {
+		t.Fatalf("unseeded timeout = %s, want 500ms", gotNoSeedTimeout)
+	}
+	if elapsedLAN >= elapsedNoSeed/2 {
+		t.Fatalf("LAN seeded silent probe took %s, expected much faster than unseeded %s", elapsedLAN, elapsedNoSeed)
+	}
+
+	// Also verify TCPAdaptive end-to-end with SeedRTT on loopback.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	open := ln.Addr().(*net.TCPAddr).Port
+	d := &netutil.Dialer{Limiter: netutil.NewLimiter(0), Timeout: time.Second}
+	got := TCPAdaptive(context.Background(), netip.MustParseAddr("127.0.0.1"), []int{open}, TCPOptions{
+		Workers:    2,
+		Dialer:     d,
+		MaxTimeout: time.Second,
+		SeedRTT:    2 * time.Millisecond,
+	})
+	if len(got) != 1 || got[0] != open {
+		t.Fatalf("TCPAdaptive with SeedRTT = %v, want [%d]", got, open)
+	}
+}

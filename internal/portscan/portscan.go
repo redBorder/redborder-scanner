@@ -26,6 +26,8 @@ type TCPOptions struct {
 	MinTimeout time.Duration
 	// Ports known to answer (discovery): probed first to measure the RTT.
 	Seed []int
+	// SeedRTT is an optional RTT measured during discovery (e.g. ICMP) to seed the estimator.
+	SeedRTT time.Duration
 	// Counts the ports probed (progress of the host), may be nil.
 	Probed *atomic.Int64
 }
@@ -35,11 +37,16 @@ type TCPOptions struct {
 // drops (or rate limits its rejects) not to take tens of minutes.
 const MinTimeout = 250 * time.Millisecond
 
+// MinTimeoutLAN is the lower connect timeout floor used when discovery
+// measured a LAN-grade RTT (< lanRTTThreshold).
+const MinTimeoutLAN = 100 * time.Millisecond
+
 // silentProbes: after this many attempts without a single answer the host
 // filters everything silently; the timeout is lowered to silentTimeout.
 const (
-	silentProbes  = 512
-	silentTimeout = 500 * time.Millisecond
+	silentProbes    = 512
+	silentTimeout   = 500 * time.Millisecond
+	lanRTTThreshold = 10 * time.Millisecond
 )
 
 // TCP returns the open ports of ip among ports, using up to workers
@@ -48,20 +55,40 @@ func TCP(ctx context.Context, ip netip.Addr, ports []int, workers int, d *netuti
 	return TCPAdaptive(ctx, ip, ports, TCPOptions{Workers: workers, Dialer: d, MaxTimeout: d.Timeout, MinTimeout: d.Timeout})
 }
 
+func newRTTEstimator(o TCPOptions) *rttEstimator {
+	maxT := o.MaxTimeout
+	if maxT <= 0 {
+		maxT = 1500 * time.Millisecond
+	}
+	minT := o.MinTimeout
+	if minT <= 0 {
+		if o.SeedRTT > 0 && o.SeedRTT < lanRTTThreshold {
+			minT = min(MinTimeoutLAN, maxT)
+		} else {
+			minT = min(MinTimeout, maxT)
+		}
+	} else if minT > maxT {
+		minT = min(MinTimeout, maxT)
+	}
+	est := &rttEstimator{min: minT, max: maxT}
+	if o.SeedRTT > 0 {
+		est.sample(o.SeedRTT)
+	}
+	return est
+}
+
 // TCPAdaptive returns the open ports of ip among ports. Connect scan: an
 // answer (SYN-ACK, RST, ICMP reject) is a round trip sample; a port that
 // does not answer within the current timeout is filtered.
 func TCPAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions) []int {
+	return tcpAdaptive(ctx, ip, ports, o, o.Dialer.DialTimed)
+}
+
+func tcpAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions, dial dialTimedFunc) []int {
 	if o.Workers <= 0 {
 		o.Workers = 64
 	}
-	if o.MaxTimeout <= 0 {
-		o.MaxTimeout = 1500 * time.Millisecond
-	}
-	if o.MinTimeout <= 0 || o.MinTimeout > o.MaxTimeout {
-		o.MinTimeout = min(MinTimeout, o.MaxTimeout)
-	}
-	est := &rttEstimator{min: o.MinTimeout, max: o.MaxTimeout}
+	est := newRTTEstimator(o)
 	var (
 		mu   sync.Mutex
 		open []int
@@ -69,7 +96,7 @@ func TCPAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions) 
 		wg   sync.WaitGroup
 	)
 	probe := func(p int) {
-		if probePort(ctx, ip, p, o.Dialer.DialTimed, est, o.Probed, resourceRetryDelay) {
+		if probePort(ctx, ip, p, dial, est, o.Probed, resourceRetryDelay) {
 			mu.Lock()
 			open = append(open, p)
 			mu.Unlock()

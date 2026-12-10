@@ -107,9 +107,17 @@ func TestTimeoutPolicyDefaultsAndClamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if jDef.Policy.HostTimeoutS != 300 || jDef.Policy.MaxDurationS != 0 ||
+	if jDef.Policy.HostTimeoutS != 0 || jDef.Policy.MaxDurationS != 0 ||
 		jDef.Policy.ConnectTimeoutMs != 1500 || jDef.Policy.ReadTimeoutMs != 3000 {
 		t.Fatalf("unexpected defaults: %+v", jDef.Policy)
+	}
+
+	jAll, err := Parse(strings.NewReader(base + `{"port_scope":"all","safe_mode":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jAll.Policy.HostTimeoutS != 0 {
+		t.Fatalf("port_scope all should not impose implicit host timeout, got %d", jAll.Policy.HostTimeoutS)
 	}
 
 	jCustom, err := Parse(strings.NewReader(base + `{"host_timeout_s":600,"max_duration_s":1800,"connect_timeout_ms":5000,"read_timeout_ms":10000}}`))
@@ -125,7 +133,7 @@ func TestTimeoutPolicyDefaultsAndClamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if jNeg.Policy.HostTimeoutS != 300 || jNeg.Policy.MaxDurationS != 0 ||
+	if jNeg.Policy.HostTimeoutS != 0 || jNeg.Policy.MaxDurationS != 0 ||
 		jNeg.Policy.ConnectTimeoutMs != 1500 || jNeg.Policy.ReadTimeoutMs != 3000 {
 		t.Fatalf("negative values not defaulted: %+v", jNeg.Policy)
 	}

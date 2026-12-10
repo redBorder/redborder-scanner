@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"redborder-scanner/internal/checks"
@@ -217,8 +218,7 @@ func buildLegacyTLS1011Suites() []uint16 {
 	return out
 }
 
-// tlsProtocols tests deprecated protocol versions and weak ciphers, one
-// handshake each.
+// tlsProtocols tests deprecated protocol versions and weak ciphers in parallel.
 func (a *analyzer) tlsProtocols() {
 	a.tlsProtocolsWith(a.dial)
 }
@@ -227,31 +227,49 @@ func (a *analyzer) tlsProtocolsWith(dialFn func() (net.Conn, error)) {
 	if a.ctx.Err() != nil || dialFn == nil {
 		return
 	}
-	if tc := a.handshakeWith(dialFn, tls.VersionTLS10, tls.VersionTLS10, suitesTLS1011); tc != nil {
-		tc.Close()
-		a.finding(checks.TLS10Enabled, "A TLS 1.0 handshake succeeded.")
+	type probeHit struct {
+		id string
+		ev string
 	}
-	if a.ctx.Err() != nil {
-		return
+	var hits [4]probeHit
+	var wg sync.WaitGroup
+
+	probes := [4]struct {
+		minV, maxV uint16
+		suites     []uint16
+		checkID    string
+		fixedEv    string
+	}{
+		{tls.VersionTLS10, tls.VersionTLS10, suitesTLS1011, checks.TLS10Enabled, "A TLS 1.0 handshake succeeded."},
+		{tls.VersionTLS11, tls.VersionTLS11, suitesTLS1011, checks.TLS11Enabled, "A TLS 1.1 handshake succeeded."},
+		{tls.VersionTLS10, tls.VersionTLS12, suites3DES, checks.TLSSweet32, ""},
+		{tls.VersionTLS10, tls.VersionTLS12, suitesRC4, checks.TLSRC4, ""},
 	}
-	if tc := a.handshakeWith(dialFn, tls.VersionTLS11, tls.VersionTLS11, suitesTLS1011); tc != nil {
-		tc.Close()
-		a.finding(checks.TLS11Enabled, "A TLS 1.1 handshake succeeded.")
+
+	for i, p := range probes {
+		wg.Add(1)
+		go func(idx int, minV, maxV uint16, suites []uint16, checkID, fixedEv string) {
+			defer wg.Done()
+			if a.ctx.Err() != nil {
+				return
+			}
+			tc := a.handshakeWith(dialFn, minV, maxV, suites)
+			if tc == nil {
+				return
+			}
+			ev := fixedEv
+			if ev == "" {
+				ev = "Negotiated " + tls.CipherSuiteName(tc.ConnectionState().CipherSuite) + "."
+			}
+			tc.Close()
+			hits[idx] = probeHit{id: checkID, ev: ev}
+		}(i, p.minV, p.maxV, p.suites, p.checkID, p.fixedEv)
 	}
-	if a.ctx.Err() != nil {
-		return
-	}
-	if tc := a.handshakeWith(dialFn, tls.VersionTLS10, tls.VersionTLS12, suites3DES); tc != nil {
-		name := tls.CipherSuiteName(tc.ConnectionState().CipherSuite)
-		tc.Close()
-		a.finding(checks.TLSSweet32, "Negotiated "+name+".")
-	}
-	if a.ctx.Err() != nil {
-		return
-	}
-	if tc := a.handshakeWith(dialFn, tls.VersionTLS10, tls.VersionTLS12, suitesRC4); tc != nil {
-		name := tls.CipherSuiteName(tc.ConnectionState().CipherSuite)
-		tc.Close()
-		a.finding(checks.TLSRC4, "Negotiated "+name+".")
+	wg.Wait()
+
+	for _, h := range hits {
+		if h.id != "" {
+			a.finding(h.id, h.ev)
+		}
 	}
 }

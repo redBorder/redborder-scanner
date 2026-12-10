@@ -66,6 +66,48 @@ func (l *Limiter) Wait(ctx context.Context) error {
 	}
 }
 
+// HostLimiter enforces an independent per-IP rate limit so no single target is
+// flooded even when global scan concurrency is high.
+type HostLimiter struct {
+	rate     int
+	mu       sync.Mutex
+	limiters map[netip.Addr]*Limiter
+}
+
+// NewHostLimiter allows ratePerHost operations per second to each distinct IP
+// (ratePerHost <= 0: unlimited).
+func NewHostLimiter(ratePerHost int) *HostLimiter {
+	if ratePerHost <= 0 {
+		return &HostLimiter{}
+	}
+	return &HostLimiter{
+		rate:     ratePerHost,
+		limiters: map[netip.Addr]*Limiter{},
+	}
+}
+
+// Wait blocks until the next operation to ip is allowed or ctx ends.
+func (h *HostLimiter) Wait(ctx context.Context, ip netip.Addr) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if h == nil || h.rate <= 0 {
+		return nil
+	}
+	key := ip.Unmap()
+	h.mu.Lock()
+	if h.limiters == nil {
+		h.limiters = map[netip.Addr]*Limiter{}
+	}
+	lim := h.limiters[key]
+	if lim == nil {
+		lim = NewLimiter(h.rate)
+		h.limiters[key] = lim
+	}
+	h.mu.Unlock()
+	return lim.Wait(ctx)
+}
+
 const (
 	minOpenFDs     = 64
 	maxOpenFDs     = 4096
@@ -90,9 +132,10 @@ func defaultMaxOpen() int {
 
 // Dialer opens rate-limited TCP and UDP connections bounded by an FD semaphore.
 type Dialer struct {
-	Limiter *Limiter
-	Timeout time.Duration
-	MaxOpen int
+	Limiter     *Limiter
+	HostLimiter *HostLimiter
+	Timeout     time.Duration
+	MaxOpen     int
 
 	semOnce sync.Once
 	sem     chan struct{}
@@ -129,6 +172,9 @@ func Addr(ip netip.Addr, port int) string {
 
 // Dial connects to ip:port over TCP.
 func (d *Dialer) Dial(ctx context.Context, ip netip.Addr, port int) (net.Conn, error) {
+	if err := d.HostLimiter.Wait(ctx, ip); err != nil {
+		return nil, err
+	}
 	if err := d.Limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
@@ -145,6 +191,9 @@ func (d *Dialer) Dial(ctx context.Context, ip netip.Addr, port int) (net.Conn, e
 // how long the connection attempt took on the wire (without the wait for
 // the limiter or semaphore): a round trip when the port answered (open or RST).
 func (d *Dialer) DialTimed(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error) {
+	if err := d.HostLimiter.Wait(ctx, ip); err != nil {
+		return nil, 0, err
+	}
 	if err := d.Limiter.Wait(ctx); err != nil {
 		return nil, 0, err
 	}
@@ -169,6 +218,9 @@ func Answered(err error) bool {
 
 // DialUDP opens a connected UDP socket to ip:port.
 func (d *Dialer) DialUDP(ctx context.Context, ip netip.Addr, port int) (net.Conn, error) {
+	if err := d.HostLimiter.Wait(ctx, ip); err != nil {
+		return nil, err
+	}
 	if err := d.Limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
