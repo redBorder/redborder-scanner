@@ -590,3 +590,81 @@ func TestBinaryVersionWithoutRulesDir(t *testing.T) {
 		t.Fatalf("expected non-empty version output")
 	}
 }
+
+func TestParseLogLevel(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    bool
+		wantErr bool
+	}{
+		{"", false, false},
+		{"info", false, false},
+		{"INFO", false, false},
+		{"debug", true, false},
+		{" DEBUG ", true, false},
+		{"trace", false, true},
+	} {
+		got, err := parseLogLevel(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("parseLogLevel(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+		}
+		if err == nil && got != tc.want {
+			t.Fatalf("parseLogLevel(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCmdDebugAndResolveLogLevel(t *testing.T) {
+	origState := stateDir
+	stateDir = t.TempDir()
+	t.Cleanup(func() { stateDir = origState })
+
+	// Default: off.
+	if v, err := resolveLogLevel("info", false, "", debugFlagPath()); err != nil || v {
+		t.Fatalf("default resolveLogLevel = (%v, %v), want (false, nil)", v, err)
+	}
+
+	// Toggle on creates marker file and enables debug.
+	if err := cmdDebug([]string{"on"}); err != nil {
+		t.Fatalf("cmdDebug(on): %v", err)
+	}
+	if _, err := os.Stat(debugFlagPath()); err != nil {
+		t.Fatalf("expected debug marker file: %v", err)
+	}
+	if v, err := resolveLogLevel("info", false, "", debugFlagPath()); err != nil || !v {
+		t.Fatalf("with marker file resolveLogLevel = (%v, %v), want (true, nil)", v, err)
+	}
+
+	// Env var overrides marker file; explicit flag overrides env var.
+	if v, err := resolveLogLevel("info", false, "info", debugFlagPath()); err != nil || v {
+		t.Fatalf("env=info should override marker: got (%v, %v)", v, err)
+	}
+	if v, err := resolveLogLevel("debug", true, "info", debugFlagPath()); err != nil || !v {
+		t.Fatalf("flag=debug should override env=info: got (%v, %v)", v, err)
+	}
+	if v, err := resolveLogLevel("info", true, "debug", debugFlagPath()); err != nil || v {
+		t.Fatalf("flag=info should override env=debug: got (%v, %v)", v, err)
+	}
+
+	// Status and idempotent off.
+	if err := cmdDebug([]string{"status"}); err != nil {
+		t.Fatalf("cmdDebug(status): %v", err)
+	}
+	if err := cmdDebug([]string{"off"}); err != nil {
+		t.Fatalf("cmdDebug(off): %v", err)
+	}
+	if err := cmdDebug([]string{"off"}); err != nil {
+		t.Fatalf("second cmdDebug(off) should be idempotent: %v", err)
+	}
+	if v, err := resolveLogLevel("info", false, "", debugFlagPath()); err != nil || v {
+		t.Fatalf("after off resolveLogLevel = (%v, %v), want (false, nil)", v, err)
+	}
+
+	// Invalid action or too many args rejected.
+	if err := cmdDebug([]string{"invalid"}); err == nil {
+		t.Fatal("expected error for invalid debug action")
+	}
+	if err := cmdDebug([]string{"on", "extra"}); err == nil {
+		t.Fatal("expected error for extra args")
+	}
+}

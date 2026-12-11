@@ -1559,3 +1559,62 @@ func TestDiscoveryPortsForAndEffectiveScanRate(t *testing.T) {
 		t.Fatalf("unavailable conntrack: got %d (log=%q), want 3000 (empty)", got, buf.String())
 	}
 }
+
+func TestRunLoggingInfoAndDebug(t *testing.T) {
+	runOnce := func(verbose bool) string {
+		origVerbose := Verbose
+		origSweep := discoverySweepFn
+		origScan := scanHostFn
+		t.Cleanup(func() {
+			Verbose = origVerbose
+			discoverySweepFn = origSweep
+			scanHostFn = origScan
+		})
+		Verbose = verbose
+
+		ip := netip.MustParseAddr("192.0.2.42")
+		discoverySweepFn = func(_ context.Context, _ []netip.Addr, _ discovery.Options) map[netip.Addr]*discovery.Alive {
+			return map[netip.Addr]*discovery.Alive{
+				ip: {Reason: "icmp", RTT: 2 * time.Millisecond},
+			}
+		}
+		scanHostFn = func(_ context.Context, hj hostJob, _ []int, _ job.Policy, _ *netutil.Dialer, _ fingerprint.Options, _ *atomic.Int64, _ *log.Logger) report.Host {
+			return report.Host{
+				IP:         hj.addr.String(),
+				Reason:     hj.alive.Reason,
+				Hostname:   "app1.local",
+				OS:         "Linux",
+				DeviceType: "server",
+				Services:   []report.Service{{Port: 22, Protocol: "tcp", Name: "ssh"}},
+				Findings:   []report.Finding{},
+			}
+		}
+
+		j := testJob("none")
+		j.Policy.PortScope = job.ScopeNone
+		j.Targets = []string{ip.String()}
+		j.Policy.PingICMP = true
+		j.Policy.PingTCP = true
+		j.Policy.AssumeUp = false
+
+		var logBuf bytes.Buffer
+		fin := RunWithRules(context.Background(), j, rules.Default(), &fakePoster{}, log.New(&logBuf, "", 0))
+		if fin.Status != report.StatusCompleted {
+			t.Fatalf("status = %q (err=%q), want completed", fin.Status, fin.Error)
+		}
+		return logBuf.String()
+	}
+
+	infoLogs := runOnce(false)
+	if !strings.Contains(infoLogs, "config rate=") || !strings.Contains(infoLogs, "chunk 1/1 (1/1 targets): 1 alive (icmp=1 tcp=0 assumed=0)") {
+		t.Fatalf("expected startup config and chunk summary in info logs, got:\n%s", infoLogs)
+	}
+	if strings.Contains(infoLogs, "[debug]") {
+		t.Fatalf("unexpected [debug] lines in info mode:\n%s", infoLogs)
+	}
+
+	debugLogs := runOnce(true)
+	if !strings.Contains(debugLogs, "[debug] host 192.0.2.42 up (icmp, rtt=2ms) hostname=\"app1.local\" os=\"Linux\" role=\"server\" services=1 findings=0") {
+		t.Fatalf("expected per-host [debug] line in debug mode, got:\n%s", debugLogs)
+	}
+}

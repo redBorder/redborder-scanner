@@ -22,6 +22,10 @@ starts every scan and the engine reports the results back to it over HTTPS.
   lean `discovery_tcp_large` port list on subnets > 1,024 hosts and automatic
   local `nf_conntrack` rate clamping); MAC address from ARP/NDP neighbour
   tables, rate-limited reverse DNS fallback.
+* **Logging**: `/var/log/rb-scanner/run-<id>.log` logs startup config and
+  per-chunk discovery summaries by default (`info`). Toggle per-host debug logs
+  for WebUI-launched runs with `rb-scanner debug on|off|status` (or override
+  per run with `-log-level debug` / `RB_SCANNER_LOG_LEVEL=debug`).
 * **Ports**: stateless raw TCP SYN scan with host interleaving when
   `CAP_NET_RAW` is available (falling back automatically to adaptive TCP connect
   scan, and always using connect scan in `safe_mode`), with per-host rate pacing

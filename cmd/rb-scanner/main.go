@@ -4,6 +4,7 @@
 //	rb-scanner run -job FILE|-    run a job in the foreground
 //	rb-scanner cancel -run-id N   stop a background run
 //	rb-scanner status             list the runs in progress
+//	rb-scanner debug [on|off|status] toggle debug logging for subsequent runs
 //	rb-scanner checks             print the check catalog (JSON)
 //	rb-scanner validate-rules     validate YAML rule files in the rules directory
 //	rb-scanner version
@@ -55,8 +56,20 @@ var (
 	stateDir       = envOr("RB_SCANNER_STATE_DIR", defaultStateDir)
 	logDir         = envOr("RB_SCANNER_LOG_DIR", defaultLogDir)
 	rulesDir       = envOr("RB_SCANNER_RULES_DIR", defaultRulesDir)
+	logLevel       = envOr("RB_SCANNER_LOG_LEVEL", "info")
 	selfExecutable = os.Executable
 )
+
+func parseLogLevel(level string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "info":
+		return false, nil
+	case "debug":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid log level %q (want info or debug)", level)
+	}
+}
 
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
@@ -80,6 +93,8 @@ func main() {
 		err = cmdCancel(os.Args[2:])
 	case "status":
 		err = cmdStatus()
+	case "debug":
+		err = cmdDebug(os.Args[2:])
 	case "checks":
 		err = cmdChecks(os.Args[2:])
 	case "validate-rules":
@@ -97,7 +112,60 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: rb-scanner start|run -job FILE|cancel -run-id N|status|checks|validate-rules|version")
+	fmt.Fprintln(os.Stderr, "usage: rb-scanner start|run -job FILE|cancel -run-id N|status|debug [on|off|status]|checks|validate-rules|version")
+}
+
+func debugFlagPath() string {
+	return filepath.Join(stateDir, "debug")
+}
+
+func resolveLogLevel(flagVal string, flagSet bool, envVal, debugFile string) (bool, error) {
+	if flagSet {
+		return parseLogLevel(flagVal)
+	}
+	if strings.TrimSpace(envVal) != "" {
+		return parseLogLevel(envVal)
+	}
+	if debugFile != "" {
+		if _, err := os.Stat(debugFile); err == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func cmdDebug(args []string) error {
+	action := "status"
+	if len(args) > 1 {
+		return errors.New("usage: rb-scanner debug [on|off|status]")
+	}
+	if len(args) == 1 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	path := debugFlagPath()
+	switch action {
+	case "on":
+		if err := os.MkdirAll(stateDir, 0o750); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte("debug\n"), 0o644); err != nil {
+			return err
+		}
+		printJSON(map[string]any{"ok": true, "debug": true, "file": path})
+		return nil
+	case "off":
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		printJSON(map[string]any{"ok": true, "debug": false, "file": path})
+		return nil
+	case "status":
+		_, err := os.Stat(path)
+		printJSON(map[string]any{"ok": true, "debug": err == nil, "file": path})
+		return nil
+	default:
+		return fmt.Errorf("unknown debug action %q (want on, off, or status)", action)
+	}
 }
 
 func cmdChecks(args []string) error {
@@ -383,9 +451,21 @@ func cmdRun(args []string) error {
 	jobPath := fs.String("job", "-", "job file, - for stdin")
 	pidfile := fs.String("pidfile", "", "write the pid here while running")
 	rdir := fs.String("rules-dir", rulesDir, "rules directory")
+	lvl := fs.String("log-level", logLevel, "log level: info or debug")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	logLevelSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "log-level" {
+			logLevelSet = true
+		}
+	})
+	verbose, err := resolveLogLevel(*lvl, logLevelSet, os.Getenv("RB_SCANNER_LOG_LEVEL"), debugFlagPath())
+	if err != nil {
+		return err
+	}
+	runner.Verbose = verbose
 	var in io.Reader = os.Stdin
 	var jobFile *os.File
 	if *jobPath != "-" {

@@ -47,6 +47,7 @@ var (
 	PerHostServices    = 8
 	DiscoveryTimeout    = 2 * time.Second
 	CancelFlushTimeout  = 15 * time.Second
+	Verbose             = false
 	discoverySweepFn    = discovery.Sweep
 	reverseNameFn       = discovery.ReverseName
 	conntrackSafeRateFn = netutil.ConntrackSafeRate
@@ -183,11 +184,16 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 	}
 	logger.Printf("run %d: %d target addresses, %d ports per host", j.RunID, len(addrs), len(portList))
 
-	discPorts := discoveryPortsFor(pack, len(addrs))
-	if len(addrs) > largeSubnetThreshold && j.Policy.PingTCP {
-		logger.Printf("run %d: large subnet (%d hosts), using %d TCP discovery ports", j.RunID, len(addrs), len(discPorts))
+	verbose := Verbose
+	logLevelName := "info"
+	if verbose {
+		logLevelName = "debug"
 	}
+	discPorts := discoveryPortsFor(pack, len(addrs))
+	chunkSize := discoveryChunkSize(len(addrs))
 	rate := effectiveScanRate(j.Policy.Rate, len(addrs), max(len(portList), len(discPorts)), logger, j.RunID)
+	logger.Printf("run %d: config rate=%dpps chunk=%d discovery=%s tcp_ports=%d safe_mode=%v log_level=%s",
+		j.RunID, rate, chunkSize, describeDiscovery(j.Policy), len(discPorts), j.Policy.SafeMode, logLevelName)
 	lim := netutil.NewLimiter(rate)
 	hostLim := netutil.NewHostLimiter(perHostRate(j.Policy))
 	dialer := &netutil.Dialer{Limiter: lim, HostLimiter: hostLim, Timeout: time.Duration(j.Policy.ConnectTimeoutMs) * time.Millisecond}
@@ -251,7 +257,12 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 							stop := trackProbes(&probed, &st.probed)
 							defer stop(0)
 						}
-						return scanHostFn(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed, logger), true
+						h := scanHostFn(ctx, hj, portList, j.Policy, dialer, fpOpts, &probed, logger)
+						if verbose {
+							logger.Printf("run %d: [debug] host %s up (%s, rtt=%s) hostname=%q os=%q role=%q services=%d findings=%d",
+								j.RunID, h.IP, h.Reason, hj.alive.RTT.Round(time.Millisecond), h.Hostname, h.OS, h.DeviceType, len(h.Services), len(h.Findings))
+						}
+						return h, true
 					}()
 					if ctx.Err() != nil {
 						return
@@ -303,7 +314,7 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 			logger.Printf("run %d: raw SYN host discovery unavailable (check CAP_NET_RAW / SELinux), falling back to TCP connect", j.RunID)
 		}
 	}
-	chunkSize := discoveryChunkSize(len(addrs))
+	totalChunks := (len(addrs) + chunkSize - 1) / chunkSize
 loop:
 	for i := 0; i < len(addrs); i += chunkSize {
 		if ctx.Err() != nil {
@@ -314,6 +325,8 @@ loop:
 			end = len(addrs)
 		}
 		chunk := addrs[i:end]
+		chunkNum := i/chunkSize + 1
+		chunkStart := time.Now()
 		var alive map[netip.Addr]*discovery.Alive
 		if j.Policy.AssumeUp {
 			alive = map[netip.Addr]*discovery.Alive{}
@@ -331,6 +344,9 @@ loop:
 		if ctx.Err() != nil {
 			break
 		}
+		nICMP, nTCP, nAssumed := countAliveReasons(alive)
+		logger.Printf("run %d: chunk %d/%d (%d/%d targets): %d alive (icmp=%d tcp=%d assumed=%d) in %s",
+			j.RunID, chunkNum, totalChunks, end, len(addrs), len(alive), nICMP, nTCP, nAssumed, time.Since(chunkStart).Round(time.Millisecond))
 		macs := discovery.NeighbourMACs()
 		st.mu.Lock()
 		st.up += len(alive)
@@ -782,4 +798,42 @@ func sendProgress(ctx context.Context, st *state, client Poster, cancel context.
 // Describe is used in logs.
 func Describe(j *job.Job) string {
 	return fmt.Sprintf("run=%d targets=%v exclusions=%v scope=%s", j.RunID, j.Targets, j.Exclusions, j.Policy.PortScope)
+}
+
+func describeDiscovery(p job.Policy) string {
+	var parts []string
+	if p.PingICMP {
+		parts = append(parts, "icmp")
+	}
+	if p.PingTCP {
+		if p.SafeMode {
+			parts = append(parts, "tcp-connect")
+		} else {
+			parts = append(parts, "tcp-syn")
+		}
+	}
+	if p.AssumeUp {
+		parts = append(parts, "assume-up")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "+")
+}
+
+func countAliveReasons(alive map[netip.Addr]*discovery.Alive) (icmpCount, tcpCount, assumedCount int) {
+	for _, a := range alive {
+		if a == nil {
+			continue
+		}
+		switch {
+		case a.Reason == "icmp":
+			icmpCount++
+		case strings.HasPrefix(a.Reason, "tcp"):
+			tcpCount++
+		case a.Reason == "assumed":
+			assumedCount++
+		}
+	}
+	return icmpCount, tcpCount, assumedCount
 }
