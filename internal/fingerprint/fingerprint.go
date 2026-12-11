@@ -16,6 +16,7 @@ import (
 	"redborder-scanner/internal/checks"
 	"redborder-scanner/internal/netutil"
 	"redborder-scanner/internal/report"
+	"redborder-scanner/internal/rules"
 )
 
 // Options for one host.
@@ -25,6 +26,15 @@ type Options struct {
 	Active          bool // run active checks (anonymous logins, default communities...)
 	Safe            bool // fragile networks: no protocol payloads on OT ports, no intrusive checks
 	SNMPCommunities []string
+	Rules           *rules.Pack // optional custom rules pack; nil uses rules.Default()
+	Hostname        string      // target hostname when known (used for TLS SNI and HTTP Host)
+}
+
+func (o Options) pack() *rules.Pack {
+	if o.Rules != nil {
+		return o.Rules
+	}
+	return rules.Default()
 }
 
 // HostInfo gathers the OS hints the probes find (SMB, SNMP, banners).
@@ -54,24 +64,48 @@ type analyzer struct {
 	res  Result
 }
 
+func (a *analyzer) pack() *rules.Pack {
+	return a.o.pack()
+}
+
 func (a *analyzer) finding(id, evidence string) {
-	c := checks.Catalog[id]
+	c, ok := checks.Lookup(a.pack(), id)
+	if !ok {
+		return
+	}
 	if c.Intrusive && (a.o.Safe || !a.o.Active) {
 		return
 	}
-	a.res.Findings = append(a.res.Findings, checks.New(id, a.port, a.res.Service.Protocol, evidence))
+	a.res.Findings = append(a.res.Findings, checks.NewFrom(a.pack(), id, a.port, a.res.Service.Protocol, evidence))
 }
 
 func (a *analyzer) dial() (net.Conn, error) { return a.o.Dialer.Dial(a.ctx, a.ip, a.port) }
 
 // TCP analyses an open TCP port.
 func TCP(ctx context.Context, ip netip.Addr, port int, o Options, info *HostInfo) Result {
+	if info == nil {
+		info = &HostInfo{}
+	}
 	a := &analyzer{ctx: ctx, ip: ip, port: port, o: o, info: info}
-	a.res.Service = report.Service{Port: port, Protocol: "tcp", Name: wellKnownNames[port]}
+	pack := a.pack()
+	a.res.Service = report.Service{Port: port, Protocol: "tcp", Name: pack.WellKnownName(port)}
 
-	if name, ok := otPorts[port]; ok {
-		a.res.Service.Name = wellKnownNames[port]
-		a.finding(checks.OTProtocolExposed, fmt.Sprintf("Port %d/tcp is open (%s).", port, name))
+	if ot, ok := pack.OTPortInfo(port); ok {
+		a.res.Service.Name = pack.WellKnownName(port)
+		if ot.VerifyNonOT {
+			if a.tryHTTP() {
+				return a.res
+			}
+			if a.tryTLS() && (a.res.Service.Name == "https" || a.res.Service.Extra["http_status"] != "") {
+				return a.res
+			}
+			a.finding(checks.OTProtocolExposed, fmt.Sprintf("Port %d/tcp is open (%s).", port, ot.Name))
+			return a.res
+		}
+		a.finding(checks.OTProtocolExposed, fmt.Sprintf("Port %d/tcp is open (%s).", port, ot.Name))
+		if ot.AllowTLS {
+			a.tryTLS()
+		}
 		if !o.Safe && port == 502 {
 			a.modbusDeviceID()
 		}
@@ -97,30 +131,44 @@ func TCP(ctx context.Context, ip netip.Addr, port int, o Options, info *HostInfo
 		if a.redis() {
 			return a.res
 		}
-	case 11211:
-		if a.memcached() {
+	case 5432:
+		if a.postgresql() {
 			return a.res
 		}
-	case 2375:
-		if a.docker() {
+	case 27017:
+		if a.mongodb() {
 			return a.res
 		}
 	}
 
-	if tlsPorts[port] {
+	if a.runTCPProbes() {
+		return a.res
+	}
+
+	if pack.IsTLSPort(port) {
 		if a.tryTLS() {
 			return a.res
 		}
 		if a.serverFirst() {
 			return a.res
 		}
-		a.tryHTTP(false)
+		a.tryHTTP()
+		return a.res
+	}
+	if pack.IsHTTPPort(port) {
+		if a.tryHTTP() {
+			return a.res
+		}
+		if a.serverFirst() {
+			return a.res
+		}
+		a.tryTLS()
 		return a.res
 	}
 	if a.serverFirst() {
 		return a.res
 	}
-	if a.tryHTTP(false) {
+	if a.tryHTTP() {
 		return a.res
 	}
 	a.tryTLS()
@@ -148,7 +196,7 @@ func (a *analyzer) serverFirst() bool {
 	_ = c.SetDeadline(time.Now().Add(a.o.ReadTimeout))
 
 	switch {
-	case bytes.HasPrefix(data, []byte("SSH-")):
+	case bytes.HasPrefix(data, []byte("SSH-")) || bytes.Contains(data, []byte("\nSSH-")):
 		a.ssh(c, data)
 	case bytes.HasPrefix(data, []byte("RFB ")):
 		a.vnc(c, data)
@@ -163,9 +211,11 @@ func (a *analyzer) serverFirst() bool {
 	case bytes.HasPrefix(data, []byte("+OK")):
 		a.res.Service.Name = "pop3"
 		a.setBanner(data)
+		a.starttlsPOP3(c)
 	case bytes.HasPrefix(data, []byte("* OK")):
 		a.res.Service.Name = "imap"
 		a.setBanner(data)
+		a.starttlsIMAP(c)
 	default:
 		a.setBanner(data)
 		if a.port == 23 {
@@ -179,7 +229,7 @@ func (a *analyzer) serverFirst() bool {
 func (a *analyzer) setBanner(data []byte) {
 	b := printable(data)
 	a.res.Service.Banner = b
-	prods, vers, cpes, svc := matchProducts(b)
+	prods, vers, cpes, svc := matchProducts(a.pack(), b)
 	if svc != "" {
 		a.res.Service.Name = svc
 	}
@@ -188,8 +238,8 @@ func (a *analyzer) setBanner(data []byte) {
 	}
 	a.res.Service.CPE = appendCPE(a.res.Service.CPE, cpes...)
 	lower := strings.ToLower(b)
-	for _, hint := range []string{"ubuntu", "debian", "centos", "red hat", "rocky", "almalinux", "fedora", "freebsd", "windows", "raspbian", "synology", "qnap", "mikrotik", "cisco"} {
-		if strings.Contains(lower, hint) {
+	for _, hint := range a.pack().OSHints {
+		if strings.Contains(lower, strings.ToLower(hint)) {
 			a.info.Hints = append(a.info.Hints, hint)
 		}
 	}
@@ -197,23 +247,47 @@ func (a *analyzer) setBanner(data []byte) {
 
 // banner220 is FTP or SMTP.
 func (a *analyzer) banner220(c net.Conn, data []byte) {
-	a.setBanner(data)
-	b := strings.ToLower(string(data))
+	// Drain any remaining lines of a multiline 220- greeting before sending commands.
+	greeting := append([]byte(nil), data...)
+	if !ftpReplyComplete(greeting) {
+		buf := make([]byte, 4096)
+		for !ftpReplyComplete(greeting) && len(greeting) < 16384 {
+			n, err := c.Read(buf)
+			if n > 0 {
+				greeting = append(greeting, buf[:n]...)
+			}
+			if err != nil {
+				break
+			}
+		}
+	}
+	a.setBanner(greeting)
+	b := strings.ToLower(string(greeting))
 	if a.res.Service.Name == "smtp" || strings.Contains(b, "smtp") || strings.Contains(b, "mail") || a.port == 25 || a.port == 587 {
 		a.res.Service.Name = "smtp"
+		a.starttlsSMTP(c)
 		return
 	}
 	a.res.Service.Name = "ftp"
 	feat := ftpCmd(c, "FEAT")
-	if !strings.Contains(strings.ToUpper(feat), "AUTH TLS") && !strings.Contains(strings.ToUpper(feat), "AUTH SSL") {
+	upperFeat := strings.ToUpper(feat)
+	if feat != "" && !strings.Contains(upperFeat, "AUTH TLS") && !strings.Contains(upperFeat, "AUTH SSL") {
 		a.finding(checks.FTPCleartext, "The FEAT reply does not list AUTH TLS.")
 	}
+	ranAnon := false
 	if a.o.Active && !a.o.Safe {
+		ranAnon = true
 		if r := ftpCmd(c, "USER anonymous"); strings.HasPrefix(r, "331") || strings.HasPrefix(r, "230") {
 			if strings.HasPrefix(r, "230") || strings.HasPrefix(ftpCmd(c, "PASS scanner@redborder.local"), "230") {
 				a.finding(checks.FTPAnonymous, "Logged in as 'anonymous'.")
 			}
 		}
+	}
+	upgraded := false
+	if strings.Contains(upperFeat, "AUTH TLS") {
+		upgraded = a.starttlsFTP(c, ranAnon)
+	}
+	if ranAnon && !upgraded {
 		_ = ftpCmd(c, "QUIT")
 	}
 }
@@ -234,11 +308,16 @@ func ftpCmd(c net.Conn, cmd string) string {
 	return string(out)
 }
 
-// ftpReplyComplete: the last line is "ddd text".
+// ftpReplyComplete reports whether b ends with a final "ddd ..." reply line.
 func ftpReplyComplete(b []byte) bool {
-	lines := strings.Split(strings.TrimRight(string(b), "\r\n"), "\n")
-	last := strings.TrimSpace(lines[len(lines)-1])
-	return len(last) >= 4 && last[3] == ' ' && unicode.IsDigit(rune(last[0]))
+	trimmed := strings.TrimRight(string(b), "\r\n")
+	if trimmed == "" {
+		return false
+	}
+	lines := strings.Split(trimmed, "\n")
+	last := strings.TrimRight(lines[len(lines)-1], "\r")
+	return len(last) >= 4 && last[3] == ' ' &&
+		unicode.IsDigit(rune(last[0])) && unicode.IsDigit(rune(last[1])) && unicode.IsDigit(rune(last[2]))
 }
 
 func isMySQLHandshake(b []byte) bool {
@@ -253,7 +332,9 @@ func (a *analyzer) mysql(b []byte) {
 	a.res.Service.Name = "mysql"
 	if b[4] == 0xff { // error packet: host not allowed
 		a.res.Service.Product = "MySQL"
-		a.res.Service.Banner = printable(b[7:])
+		if len(b) > 7 {
+			a.res.Service.Banner = printable(b[7:])
+		}
 		return
 	}
 	end := bytes.IndexByte(b[5:], 0)
@@ -311,31 +392,35 @@ func (a *analyzer) redis() bool {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(a.o.ReadTimeout))
-	if _, err := c.Write([]byte("INFO server\r\n")); err != nil {
+
+	pr, hasProbe := findProbe(a.pack(), "redis-noauth")
+	payload := []byte("INFO server\r\n")
+	if hasProbe && len(pr.SendBytes) > 0 {
+		payload = pr.SendBytes
+	}
+	if _, err := c.Write(payload); err != nil {
 		return false
 	}
 	buf := make([]byte, 8192)
 	n, _ := c.Read(buf)
-	resp := string(buf[:n])
+	if n == 0 {
+		return false
+	}
+	data := buf[:n]
+	resp := string(data)
 	switch {
 	case strings.HasPrefix(resp, "-NOAUTH"), strings.Contains(resp, "Authentication required"):
 		a.res.Service.Name, a.res.Service.Product = "redis", "Redis"
 		return true
-	case strings.HasPrefix(resp, "$") && strings.Contains(resp, "redis_version:"):
-		a.res.Service.Name, a.res.Service.Product = "redis", "Redis"
-		v := field(resp, "redis_version:")
-		a.res.Service.Version = v
-		if v != "" {
-			a.res.Service.CPE = appendCPE(a.res.Service.CPE, makeCPE("a", "redis", "redis", v))
-		}
-		if os := field(resp, "os:"); os != "" {
-			a.info.Hints = append(a.info.Hints, strings.ToLower(os))
-		}
-		a.finding(checks.RedisNoAuth, "INFO answered without authentication (redis_version "+v+").")
-		return true
 	case strings.HasPrefix(resp, "-DENIED"):
 		a.res.Service.Name, a.res.Service.Product = "redis", "Redis (protected mode)"
 		return true
+	}
+	if hasProbe && !probeSkip(pr, a.o) {
+		if ok, version := matchProbe(pr.Match, 0, data); ok {
+			a.applyProbe(pr, version, data)
+			return true
+		}
 	}
 	return false
 }
@@ -376,34 +461,11 @@ func (a *analyzer) rservice() bool {
 		}
 		return r
 	}, string(buf[1:n])))
-	evidence := fmt.Sprintf("Port %d/tcp answered the %s handshake", a.port, wellKnownNames[a.port])
+	evidence := fmt.Sprintf("Port %d/tcp answered the %s handshake", a.port, a.pack().WellKnownName(a.port))
 	if msg != "" {
 		evidence += fmt.Sprintf(" (%q)", msg)
 	}
 	a.finding(checks.RemoteShell, evidence+".")
-	return true
-}
-
-func (a *analyzer) memcached() bool {
-	c, err := a.dial()
-	if err != nil {
-		return false
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(a.o.ReadTimeout))
-	if _, err := c.Write([]byte("version\r\n")); err != nil {
-		return false
-	}
-	buf := make([]byte, 256)
-	n, _ := c.Read(buf)
-	resp := strings.TrimSpace(string(buf[:n]))
-	if !strings.HasPrefix(resp, "VERSION ") {
-		return false
-	}
-	v := strings.TrimPrefix(resp, "VERSION ")
-	a.res.Service.Name, a.res.Service.Product, a.res.Service.Version = "memcached", "memcached", v
-	a.res.Service.CPE = appendCPE(a.res.Service.CPE, makeCPE("a", "memcached", "memcached", v))
-	a.finding(checks.MemcachedExposed, "The 'version' command answered "+resp+" without authentication.")
 	return true
 }
 
@@ -493,18 +555,6 @@ func appendCPE(list []report.CPE, add ...report.CPE) []report.CPE {
 		}
 	}
 	return list
-}
-
-func field(text, key string) string {
-	i := strings.Index(text, key)
-	if i < 0 {
-		return ""
-	}
-	rest := text[i+len(key):]
-	if j := strings.IndexAny(rest, "\r\n"); j >= 0 {
-		rest = rest[:j]
-	}
-	return strings.TrimSpace(rest)
 }
 
 // printable keeps the readable part of a banner (max 512 chars).

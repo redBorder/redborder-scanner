@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -63,11 +64,11 @@ func parseTarget(raw string) (TargetSpec, error) {
 		from = from.Unmap()
 		endRaw := raw[i+1:]
 		var to netip.Addr
-		if from.Is4() && !strings.Contains(endRaw, ".") {
+		if from.Is4() && !strings.ContainsAny(endRaw, ".:") {
 			// short form 10.0.0.1-50
 			b := from.As4()
-			var last int
-			if _, err := fmt.Sscanf(endRaw, "%d", &last); err != nil || last < 0 || last > 255 {
+			last, err := strconv.Atoi(endRaw)
+			if err != nil || last < 0 || last > 255 {
 				return s, fmt.Errorf("invalid range %q", raw)
 			}
 			b[3] = byte(last)
@@ -78,6 +79,7 @@ func parseTarget(raw string) (TargetSpec, error) {
 			if err != nil {
 				return s, fmt.Errorf("invalid range %q", raw)
 			}
+			to = to.Unmap()
 		}
 		if from.BitLen() != to.BitLen() || to.Less(from) {
 			return s, fmt.Errorf("invalid range %q", raw)
@@ -105,10 +107,18 @@ func looksLikeIPRange(raw string) bool {
 // AllowLoopback lets tests scan listeners on 127.0.0.1; jobs never set it.
 var AllowLoopback = false
 
+func unmapPrefix(p netip.Prefix) netip.Prefix {
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+	}
+	return p
+}
+
 // Expand turns targets minus exclusions into a sorted, de-duplicated list
 // of addresses. Network and broadcast addresses of IPv4 prefixes shorter
-// than /31 are skipped. Host names are resolved (all A/AAAA records).
-// Loopback and unspecified addresses are always dropped.
+// than /31 are skipped. Host names are resolved (all A/AAAA records);
+// exclusion hostnames fail closed if they cannot be resolved.
+// Loopback, unspecified, and multicast addresses are always dropped.
 func Expand(ctx context.Context, targets, exclusions []TargetSpec) ([]netip.Addr, map[netip.Addr]string, error) {
 	excluded := map[netip.Addr]bool{}
 	var exPrefixes []netip.Prefix
@@ -117,23 +127,35 @@ func Expand(ctx context.Context, targets, exclusions []TargetSpec) ([]netip.Addr
 	for _, e := range exclusions {
 		switch {
 		case e.Prefix.IsValid():
-			exPrefixes = append(exPrefixes, e.Prefix)
+			exPrefixes = append(exPrefixes, unmapPrefix(e.Prefix))
 		case e.Hostname != "":
-			for _, a := range resolve(ctx, e.Hostname) {
-				excluded[a] = true
+			ips, err := resolve(ctx, e.Hostname)
+			if err != nil {
+				return nil, nil, fmt.Errorf("cannot resolve excluded host %q: %w", e.Hostname, err)
+			}
+			if len(ips) == 0 {
+				return nil, nil, fmt.Errorf("cannot resolve excluded host %q: no addresses", e.Hostname)
+			}
+			for _, a := range ips {
+				excluded[a.Unmap()] = true
 			}
 		default:
-			if err := walkRange(e.From, e.To, func(a netip.Addr) { excluded[a] = true }); err != nil {
+			if err := walkRange(e.From.Unmap(), e.To.Unmap(), func(a netip.Addr) { excluded[a.Unmap()] = true }); err != nil {
 				return nil, nil, err
 			}
 		}
 	}
 	isExcluded := func(a netip.Addr) bool {
+		a = a.Unmap()
 		if excluded[a] {
 			return true
 		}
+		var a16 netip.Addr
+		if a.Is4() {
+			a16 = netip.AddrFrom16(a.As16())
+		}
 		for _, p := range exPrefixes {
-			if p.Contains(a) {
+			if p.Contains(a) || (a16.IsValid() && p.Contains(a16)) {
 				return true
 			}
 		}
@@ -142,30 +164,31 @@ func Expand(ctx context.Context, targets, exclusions []TargetSpec) ([]netip.Addr
 
 	seen := map[netip.Addr]bool{}
 	var out []netip.Addr
-	add := func(a netip.Addr) error {
+	add := func(a netip.Addr) (bool, error) {
+		a = a.Unmap()
 		// never the scanner itself through loopback: it would report the
 		// services that only listen inside the box (127.0.0.0/8, ::1)
-		if seen[a] || isExcluded(a) || (!AllowLoopback && a.Unmap().IsLoopback()) || a.IsUnspecified() {
-			return nil
+		if seen[a] || isExcluded(a) || (!AllowLoopback && a.IsLoopback()) || a.IsUnspecified() || a.IsMulticast() {
+			return false, nil
 		}
 		if len(out) >= MaxTargetHosts {
-			return fmt.Errorf("too many target hosts (maximum %d)", MaxTargetHosts)
+			return false, fmt.Errorf("too many target hosts (maximum %d)", MaxTargetHosts)
 		}
 		seen[a] = true
 		out = append(out, a)
-		return nil
+		return true, nil
 	}
 
 	for _, t := range targets {
 		switch {
 		case t.Prefix.IsValid():
-			first := t.Prefix.Addr()
-			last := lastAddr(t.Prefix)
-			skipEdges := first.Is4() && t.Prefix.Bits() < 31
-			var err error
+			p := unmapPrefix(t.Prefix)
+			first := p.Addr()
+			last := lastAddr(p)
+			skipEdges := first.Is4() && p.Bits() < 31
 			for a := first; ; a = a.Next() {
-				if !(skipEdges && (a == first || a == last)) {
-					if err = add(a); err != nil {
+				if !skipEdges || (a != first && a != last) {
+					if _, err := add(a); err != nil {
 						return nil, nil, err
 					}
 				}
@@ -174,17 +197,30 @@ func Expand(ctx context.Context, targets, exclusions []TargetSpec) ([]netip.Addr
 				}
 			}
 		case t.Hostname != "":
-			for _, a := range resolve(ctx, t.Hostname) {
-				if err := add(a); err != nil {
+			ips, err := resolve(ctx, t.Hostname)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				continue
+			}
+			for _, a := range ips {
+				a = a.Unmap()
+				added, err := add(a)
+				if err != nil {
 					return nil, nil, err
 				}
-				names[a] = t.Hostname
+				if added {
+					if _, exists := names[a]; !exists {
+						names[a] = t.Hostname
+					}
+				}
 			}
 		default:
 			var addErr error
-			if err := walkRange(t.From, t.To, func(a netip.Addr) {
+			if err := walkRange(t.From.Unmap(), t.To.Unmap(), func(a netip.Addr) {
 				if addErr == nil {
-					addErr = add(a)
+					_, addErr = add(a)
 				}
 			}); err != nil {
 				return nil, nil, err
@@ -226,16 +262,20 @@ func lastAddr(p netip.Prefix) netip.Addr {
 	return a
 }
 
-func resolve(ctx context.Context, host string) []netip.Addr {
+var lookupNetIP = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+func resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	ips, err := lookupNetIP(ctx, host)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
 		out = append(out, ip.Unmap())
 	}
-	return out
+	return out, nil
 }

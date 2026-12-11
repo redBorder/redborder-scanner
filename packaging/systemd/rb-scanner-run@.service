@@ -13,8 +13,16 @@ Type=exec
 ExecStart=/usr/lib/redborder/bin/rb-scanner run -job /var/lib/rb-scanner/runs/%i/job.json -pidfile /var/lib/rb-scanner/runs/%i/pid
 StandardOutput=append:/var/log/rb-scanner/run-%i.log
 StandardError=append:/var/log/rb-scanner/run-%i.log
-# raw sockets for the ICMP/ARP discovery
+# raw sockets for ICMPv4/ICMPv6 discovery
 AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/rb-scanner /var/log/rb-scanner
+ReadOnlyPaths=/etc/rb-scanner
+LimitNOFILE=65536
 # SIGTERM: the engine stops and reports the run as canceled
 KillMode=mixed
 TimeoutStopSec=60

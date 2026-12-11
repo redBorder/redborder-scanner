@@ -11,6 +11,9 @@ packaging/rpm/*.log
 *.out
 coverage.*
 
+#sbom
+*.spdx.json
+
 # Editors / OS
 .idea/
 .vscode/

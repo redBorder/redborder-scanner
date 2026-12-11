@@ -1,0 +1,25 @@
+crypto:
+  ssh:
+    weak_kex:
+      - "diffie-hellman-group1-sha1"
+      - "diffie-hellman-group14-sha1"
+      - "diffie-hellman-group-exchange-sha1"
+      - "rsa1024-sha1"
+      - "gss-group1-sha1-toWM5Slw5Ew8Mqkay+al2g=="
+    cbc_substrings:
+      - "-cbc"
+    weak_ciphers:
+      - "arcfour"
+      - "3des"
+      - "blowfish"
+      - "cast128"
+      - "none"
+    weak_mac_substrings:
+      - "md5"
+      - "-96"
+    terrapin_strict_kex: "kex-strict-s-v00@openssh.com"
+    terrapin_chacha: "chacha20-poly1305@openssh.com"
+  tls:
+    min_rsa_bits: 2048
+    min_ecdsa_bits: 256
+    expiring_days: 30

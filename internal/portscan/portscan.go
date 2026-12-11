@@ -5,6 +5,7 @@ package portscan
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sort"
 	"sync"
@@ -25,6 +26,8 @@ type TCPOptions struct {
 	MinTimeout time.Duration
 	// Ports known to answer (discovery): probed first to measure the RTT.
 	Seed []int
+	// SeedRTT is an optional RTT measured during discovery (e.g. ICMP) to seed the estimator.
+	SeedRTT time.Duration
 	// Counts the ports probed (progress of the host), may be nil.
 	Probed *atomic.Int64
 }
@@ -34,11 +37,16 @@ type TCPOptions struct {
 // drops (or rate limits its rejects) not to take tens of minutes.
 const MinTimeout = 250 * time.Millisecond
 
+// MinTimeoutLAN is the lower connect timeout floor used when discovery
+// measured a LAN-grade RTT (< lanRTTThreshold).
+const MinTimeoutLAN = 100 * time.Millisecond
+
 // silentProbes: after this many attempts without a single answer the host
 // filters everything silently; the timeout is lowered to silentTimeout.
 const (
-	silentProbes  = 512
-	silentTimeout = 500 * time.Millisecond
+	silentProbes    = 512
+	silentTimeout   = 500 * time.Millisecond
+	lanRTTThreshold = 10 * time.Millisecond
 )
 
 // TCP returns the open ports of ip among ports, using up to workers
@@ -47,20 +55,40 @@ func TCP(ctx context.Context, ip netip.Addr, ports []int, workers int, d *netuti
 	return TCPAdaptive(ctx, ip, ports, TCPOptions{Workers: workers, Dialer: d, MaxTimeout: d.Timeout, MinTimeout: d.Timeout})
 }
 
+func newRTTEstimator(o TCPOptions) *rttEstimator {
+	maxT := o.MaxTimeout
+	if maxT <= 0 {
+		maxT = 1500 * time.Millisecond
+	}
+	minT := o.MinTimeout
+	if minT <= 0 {
+		if o.SeedRTT > 0 && o.SeedRTT < lanRTTThreshold {
+			minT = min(MinTimeoutLAN, maxT)
+		} else {
+			minT = min(MinTimeout, maxT)
+		}
+	} else if minT > maxT {
+		minT = min(MinTimeout, maxT)
+	}
+	est := &rttEstimator{min: minT, max: maxT}
+	if o.SeedRTT > 0 {
+		est.sample(o.SeedRTT)
+	}
+	return est
+}
+
 // TCPAdaptive returns the open ports of ip among ports. Connect scan: an
 // answer (SYN-ACK, RST, ICMP reject) is a round trip sample; a port that
 // does not answer within the current timeout is filtered.
 func TCPAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions) []int {
+	return tcpAdaptive(ctx, ip, ports, o, o.Dialer.DialTimed)
+}
+
+func tcpAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions, dial dialTimedFunc) []int {
 	if o.Workers <= 0 {
 		o.Workers = 64
 	}
-	if o.MaxTimeout <= 0 {
-		o.MaxTimeout = 1500 * time.Millisecond
-	}
-	if o.MinTimeout <= 0 || o.MinTimeout > o.MaxTimeout {
-		o.MinTimeout = min(MinTimeout, o.MaxTimeout)
-	}
-	est := &rttEstimator{min: o.MinTimeout, max: o.MaxTimeout}
+	est := newRTTEstimator(o)
 	var (
 		mu   sync.Mutex
 		open []int
@@ -68,21 +96,10 @@ func TCPAdaptive(ctx context.Context, ip netip.Addr, ports []int, o TCPOptions) 
 		wg   sync.WaitGroup
 	)
 	probe := func(p int) {
-		c, took, err := o.Dialer.DialTimed(ctx, ip, p, est.timeout())
-		if o.Probed != nil {
-			o.Probed.Add(1)
-		}
-		switch {
-		case err == nil:
-			c.Close()
-			est.sample(took)
+		if probePort(ctx, ip, p, dial, est, o.Probed, resourceRetryDelay) {
 			mu.Lock()
 			open = append(open, p)
 			mu.Unlock()
-		case netutil.Answered(err):
-			est.sample(took)
-		case ctx.Err() == nil:
-			est.miss()
 		}
 	}
 
@@ -114,6 +131,7 @@ feed:
 		if seen[p] {
 			continue
 		}
+		seen[p] = true
 		select {
 		case <-ctx.Done():
 			break feed
@@ -124,6 +142,40 @@ feed:
 	wg.Wait()
 	sort.Ints(open)
 	return open
+}
+
+type dialTimedFunc func(ctx context.Context, ip netip.Addr, port int, timeout time.Duration) (net.Conn, time.Duration, error)
+
+const resourceRetryDelay = 20 * time.Millisecond
+
+func probePort(ctx context.Context, ip netip.Addr, p int, dial dialTimedFunc, est *rttEstimator, probed *atomic.Int64, retryDelay time.Duration) bool {
+	if probed != nil {
+		defer probed.Add(1)
+	}
+	c, took, err := dial(ctx, ip, p, est.timeout())
+	if err != nil && netutil.IsResourceExhausted(err) {
+		t := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+		c, took, err = dial(ctx, ip, p, est.timeout())
+	}
+	switch {
+	case err == nil:
+		c.Close()
+		est.sample(took)
+		return true
+	case netutil.Answered(err):
+		est.sample(took)
+	case netutil.IsResourceExhausted(err):
+		// Local FD / ephemeral port exhaustion: do not count as a filtered miss.
+	case ctx.Err() == nil:
+		est.miss()
+	}
+	return false
 }
 
 // rttEstimator keeps the smoothed round trip time of a host (RFC 6298) and
@@ -214,12 +266,19 @@ func UDP(ctx context.Context, ip netip.Addr, probes []UDPProbe, timeout time.Dur
 
 // Exchange sends one datagram and returns the first answer (nil on timeout).
 func Exchange(ctx context.Context, ip netip.Addr, port int, payload []byte, timeout time.Duration, d *netutil.Dialer) []byte {
+	if ctx.Err() != nil {
+		return nil
+	}
 	c, err := d.DialUDP(ctx, ip, port)
 	if err != nil {
 		return nil
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.SetDeadline(time.Now())
+	})
+	defer stop()
 	if _, err := c.Write(payload); err != nil {
 		return nil
 	}

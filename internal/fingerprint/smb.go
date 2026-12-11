@@ -1,6 +1,7 @@
 package fingerprint
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"unicode/utf16"
 
 	"redborder-scanner/internal/checks"
+	"redborder-scanner/internal/rules"
 )
 
 // smb negotiates SMB2 (dialect, signing), starts an NTLM authentication to
@@ -22,22 +24,24 @@ func (a *analyzer) smb() {
 	} else {
 		a.res.Service.Name = "microsoft-ds"
 	}
-	c, err := a.dial()
-	if err != nil {
+	a.smb2()
+	if !a.o.Safe && a.ctx.Err() == nil {
+		a.smb1()
+	}
+}
+
+func (a *analyzer) smb2() {
+	c, resp := a.smb2Negotiate(smb2NegotiateBody())
+	if c == nil {
+		// Fall back to dialects 2.0.2..3.0.2 without negotiate contexts for
+		// older servers that reject SMB 3.1.1 negotiate contexts.
+		c, resp = a.smb2Negotiate(smb2NegotiateBodyLegacy())
+	}
+	if c == nil {
 		return
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(a.o.ReadTimeout))
-	if a.port == 139 {
-		// NetBIOS session request to *SMBSERVER
-		if !netbiosSession(c) {
-			return
-		}
-	}
-	resp, err := smbRoundTrip(c, smb2Header(0, 0, 0)+string(smb2NegotiateBody()))
-	if err != nil || len(resp) < 64+65 || resp[0] != 0xfe {
-		return
-	}
+
 	body := resp[64:]
 	secMode := binary.LittleEndian.Uint16(body[2:])
 	dialect := binary.LittleEndian.Uint16(body[4:])
@@ -50,18 +54,36 @@ func (a *analyzer) smb() {
 	signingRequired := secMode&0x02 != 0
 	a.res.Service.Extra["smb_signing_required"] = fmt.Sprint(signingRequired)
 	if !signingRequired {
-		a.finding(checks.SMBSigningNotRequired, "SMB2 negotiate response security mode 0x"+fmt.Sprintf("%x", secMode)+": signing enabled but not required.")
+		state := "signing enabled but not required"
+		if secMode&0x01 == 0 {
+			state = "signing disabled"
+		}
+		a.finding(checks.SMBSigningNotRequired, fmt.Sprintf("SMB2 negotiate response security mode 0x%x: %s.", secMode, state))
 	}
 
 	// NTLM challenge
 	setup := smb2Header(1, 1, 0) + string(smb2SessionSetupBody(spnegoNegotiate()))
-	if resp, err = smbRoundTrip(c, setup); err == nil {
+	if resp, err := smbRoundTrip(c, setup); err == nil {
 		a.parseNTLMChallenge(resp)
 	}
+}
 
-	if !a.o.Safe {
-		a.smb1()
+func (a *analyzer) smb2Negotiate(negBody []byte) (net.Conn, []byte) {
+	c, err := a.dial()
+	if err != nil {
+		return nil, nil
 	}
+	_ = c.SetDeadline(time.Now().Add(a.o.ReadTimeout))
+	if a.port == 139 && !netbiosSession(c) {
+		c.Close()
+		return nil, nil
+	}
+	resp, err := smbRoundTrip(c, smb2Header(0, 0, 0)+string(negBody))
+	if err != nil || len(resp) < 64+65 || resp[0] != 0xfe || binary.LittleEndian.Uint32(resp[8:12]) != 0 {
+		c.Close()
+		return nil, nil
+	}
+	return c, resp
 }
 
 func netbiosSession(c net.Conn) bool {
@@ -116,7 +138,45 @@ func smb2Header(command, messageID uint16, sessionID uint64) string {
 	return string(h)
 }
 
+// smb2NegotiateBody builds an SMB2 NEGOTIATE request offering dialects 2.0.2
+// through 3.1.1 along with the mandatory SMB2_PREAUTH_INTEGRITY_CAPABILITIES
+// negotiate context (MS-SMB2 2.2.3.1.1).
 func smb2NegotiateBody() []byte {
+	dialects := []uint16{0x0202, 0x0210, 0x0300, 0x0302, 0x0311}
+	// Header (64) + fixed body (36) + 5 dialects (10) = 110; pad 2 bytes to 8-byte boundary (112).
+	const (
+		fixedLen    = 36
+		dialectsLen = 10
+		padLen      = 2
+		ctxBodyOff  = fixedLen + dialectsLen + padLen // 48
+		ctxMsgOff   = 64 + ctxBodyOff                 // 112 (8-byte aligned)
+		ctxHdrLen   = 8
+		ctxDataLen  = 2 + 2 + 2 + 32 // HashAlgorithmCount + SaltLength + SHA-512 + 32-byte salt
+	)
+	b := make([]byte, ctxBodyOff+ctxHdrLen+ctxDataLen)
+	binary.LittleEndian.PutUint16(b[0:], 36)
+	binary.LittleEndian.PutUint16(b[2:], uint16(len(dialects)))
+	binary.LittleEndian.PutUint16(b[4:], 1) // signing enabled
+	copy(b[12:28], "redBorderScanner")
+	binary.LittleEndian.PutUint32(b[28:], ctxMsgOff) // NegotiateContextOffset
+	binary.LittleEndian.PutUint16(b[32:], 1)         // NegotiateContextCount
+	for i, d := range dialects {
+		binary.LittleEndian.PutUint16(b[36+2*i:], d)
+	}
+	// SMB2_PREAUTH_INTEGRITY_CAPABILITIES (ContextType = 0x0001)
+	ctx := b[ctxBodyOff:]
+	binary.LittleEndian.PutUint16(ctx[0:], 0x0001)     // ContextType
+	binary.LittleEndian.PutUint16(ctx[2:], ctxDataLen) // DataLength
+	// Data: HashAlgorithmCount=1, SaltLength=32, HashAlgorithm=0x0001 (SHA-512), 32-byte Salt
+	data := ctx[ctxHdrLen:]
+	binary.LittleEndian.PutUint16(data[0:], 1)
+	binary.LittleEndian.PutUint16(data[2:], 32)
+	binary.LittleEndian.PutUint16(data[4:], 0x0001)
+	_, _ = rand.Read(data[6 : 6+32])
+	return b
+}
+
+func smb2NegotiateBodyLegacy() []byte {
 	dialects := []uint16{0x0202, 0x0210, 0x0300, 0x0302}
 	b := make([]byte, 36+2*len(dialects))
 	binary.LittleEndian.PutUint16(b[0:], 36)
@@ -231,7 +291,7 @@ func (a *analyzer) parseNTLMChallenge(resp []byte) {
 		major, minor := int(m[48]), int(m[49])
 		build := int(binary.LittleEndian.Uint16(m[50:]))
 		if build > 0 {
-			a.info.WindowsOS = windowsName(major, minor, build)
+			a.info.WindowsOS = windowsNameWithRules(a.pack(), major, minor, build)
 			a.res.Service.Extra["os"] = a.info.WindowsOS
 		}
 	}
@@ -251,40 +311,26 @@ func utf16le(b []byte) string {
 	return string(utf16.Decode(u))
 }
 
-// windowsName maps the NTLM version to a product name. Client and server
-// editions share build numbers; the name lists both when ambiguous.
+// windowsName maps the NTLM version to a product name using rules.Default().
 func windowsName(major, minor, build int) string {
-	switch {
-	case major == 10 && build >= 26100:
-		return fmt.Sprintf("Windows 11 24H2 / Server 2025 (build %d)", build)
-	case major == 10 && build >= 22631:
-		return fmt.Sprintf("Windows 11 23H2 (build %d)", build)
-	case major == 10 && build >= 22621:
-		return fmt.Sprintf("Windows 11 22H2 (build %d)", build)
-	case major == 10 && build >= 22000:
-		return fmt.Sprintf("Windows 11 21H2 (build %d)", build)
-	case major == 10 && build >= 20348:
-		return fmt.Sprintf("Windows Server 2022 (build %d)", build)
-	case major == 10 && build >= 19041:
-		return fmt.Sprintf("Windows 10 2004+ (build %d)", build)
-	case major == 10 && build >= 17763:
-		return fmt.Sprintf("Windows 10 1809 / Server 2019 (build %d)", build)
-	case major == 10 && build >= 14393:
-		return fmt.Sprintf("Windows 10 1607 / Server 2016 (build %d)", build)
-	case major == 10:
-		return fmt.Sprintf("Windows 10 (build %d)", build)
-	case major == 6 && minor == 3:
-		return fmt.Sprintf("Windows 8.1 / Server 2012 R2 (build %d)", build)
-	case major == 6 && minor == 2:
-		return fmt.Sprintf("Windows 8 / Server 2012 (build %d)", build)
-	case major == 6 && minor == 1:
-		return fmt.Sprintf("Windows 7 / Server 2008 R2 (build %d)", build)
-	case major == 6 && minor == 0:
-		return fmt.Sprintf("Windows Vista / Server 2008 (build %d)", build)
-	case major == 5 && minor == 2:
-		return fmt.Sprintf("Windows Server 2003 (build %d)", build)
-	case major == 5 && minor == 1:
-		return fmt.Sprintf("Windows XP (build %d)", build)
+	return windowsNameWithRules(rules.Default(), major, minor, build)
+}
+
+func windowsNameWithRules(pack *rules.Pack, major, minor, build int) string {
+	if pack == nil {
+		pack = rules.Default()
+	}
+	for _, wb := range pack.OS.WindowsBuilds {
+		if wb.Major != major {
+			continue
+		}
+		if wb.Minor != nil && *wb.Minor != minor {
+			continue
+		}
+		if build < wb.MinBuild {
+			continue
+		}
+		return fmt.Sprintf("%s (build %d)", wb.Name, build)
 	}
 	return fmt.Sprintf("Windows %d.%d (build %d)", major, minor, build)
 }
@@ -315,6 +361,10 @@ func (a *analyzer) smb1() {
 		return
 	}
 	if resp[32] >= 1 && binary.LittleEndian.Uint16(resp[33:]) == 0 {
+		if a.res.Service.Product == "" {
+			a.res.Service.Product = "SMB"
+			a.res.Service.Version = "SMBv1"
+		}
 		a.finding(checks.SMBv1Enabled, "The server accepted the SMBv1 dialect 'NT LM 0.12'.")
 	}
 }

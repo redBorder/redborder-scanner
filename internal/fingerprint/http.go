@@ -3,12 +3,14 @@ package fingerprint
 import (
 	"bufio"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,14 +18,41 @@ import (
 )
 
 var (
-	titleRe    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	passwordRe = regexp.MustCompile(`(?i)<input[^>]+type\s*=\s*["']?password`)
+	titleRe       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	passwordRe    = regexp.MustCompile(`(?i)<input[^>]+type\s*=\s*["']?password`)
+	httpVersionRe = regexp.MustCompile(`[0-9]+\.[0-9]+`)
 )
 
-// httpGet sends a minimal GET over conn and parses the answer.
-func httpGet(conn net.Conn, host, path string, timeout time.Duration) (*http.Response, []byte, error) {
+// httpHostHeader formats the HTTP Host header from hostname (when known) or
+// ip, bracketing IPv6 literals and appending :port when non-default.
+func httpHostHeader(ip netip.Addr, hostname string, port int, overTLS bool) string {
+	host := strings.TrimSpace(hostname)
+	if host == "" {
+		if ip.Is6() {
+			host = "[" + ip.String() + "]"
+		} else {
+			host = ip.String()
+		}
+	} else if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+		host = "[" + addr.String() + "]"
+	}
+	if (!overTLS && port != 80) || (overTLS && port != 443) {
+		return fmt.Sprintf("%s:%d", host, port)
+	}
+	return host
+}
+
+func (a *analyzer) httpHost(overTLS bool) string {
+	return httpHostHeader(a.ip, a.o.Hostname, a.port, overTLS)
+}
+
+// httpRequest sends a minimal HTTP/1.1 request over conn and parses the answer.
+func httpRequest(conn net.Conn, method, host, path string, timeout time.Duration) (*http.Response, []byte, error) {
+	if method == "" {
+		method = "GET"
+	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (compatible; redBorder-scanner)\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, host)
+	req := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (compatible; redBorder-scanner)\r\nAccept: */*\r\nConnection: close\r\n\r\n", method, path, host)
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return nil, nil, err
 	}
@@ -36,17 +65,21 @@ func httpGet(conn net.Conn, host, path string, timeout time.Duration) (*http.Res
 	return resp, body, nil
 }
 
-// tryHTTP probes plain HTTP (overTLS=false) or HTTP inside an established
-// TLS session (tlsConn != nil, handled by tryTLS).
-func (a *analyzer) tryHTTP(_ bool) bool {
+// httpGet sends a minimal GET over conn and parses the answer.
+func httpGet(conn net.Conn, host, path string, timeout time.Duration) (*http.Response, []byte, error) {
+	return httpRequest(conn, "GET", host, path, timeout)
+}
+
+// tryHTTP probes plain HTTP.
+func (a *analyzer) tryHTTP() bool {
 	c, err := a.dial()
 	if err != nil {
 		return false
 	}
-	defer c.Close()
-	resp, body, err := httpGet(c, a.ip.String(), "/", a.o.ReadTimeout)
+	resp, body, err := httpGet(c, a.httpHost(false), "/", a.o.ReadTimeout)
+	c.Close()
 	if err != nil {
-		return false
+		return a.runHTTPProbes(false, nil, nil)
 	}
 	if resp.StatusCode == http.StatusBadRequest && looksLikeTLSOnly(body) {
 		return false // plain HTTP sent to a TLS port: let tryTLS handle it
@@ -86,71 +119,117 @@ func (a *analyzer) analyzeHTTP(resp *http.Response, body []byte, overTLS bool) {
 		a.info.HTTPServers = append(a.info.HTTPServers, server)
 	}
 	if banner != "" {
-		prods, vers, cpes, _ := matchProducts(banner)
+		prods, vers, cpes, _ := matchProducts(a.pack(), banner)
 		if len(prods) > 0 && svc.Product == "" {
 			svc.Product, svc.Version = prods[0], vers[0]
 		}
 		svc.CPE = appendCPE(svc.CPE, cpes...)
-		if server != "" && regexp.MustCompile(`[0-9]+\.[0-9]+`).MatchString(server) {
+		if server != "" && httpVersionRe.MatchString(server) {
 			a.finding(checks.HTTPVersionDisclosure, "Server: "+server)
 		}
 	}
 	if svc.Product == "" && server != "" {
 		svc.Product = server
 	}
-	if !overTLS && passwordRe.Match(body) {
-		a.finding(checks.HTTPCleartextLogin, "The page / served over HTTP contains a password input field.")
-	}
-	// Elasticsearch answers its banner on /
-	var es struct {
-		ClusterName string `json:"cluster_name"`
-		Version     struct {
-			Number string `json:"number"`
-		} `json:"version"`
-		Tagline string `json:"tagline"`
-	}
-	if strings.Contains(string(body), "cluster_name") && json.Unmarshal(body, &es) == nil && es.Version.Number != "" {
-		svc.Name, svc.Product, svc.Version = "elasticsearch", "Elasticsearch", es.Version.Number
-		svc.CPE = appendCPE(svc.CPE, makeCPE("a", "elastic", "elasticsearch", es.Version.Number))
-		if resp.StatusCode == 200 {
-			a.finding(checks.ElasticNoAuth, fmt.Sprintf("GET / returned cluster %q version %s without credentials.", es.ClusterName, es.Version.Number))
-		}
+	if !overTLS {
+		a.checkHTTPCleartextLogin(resp, body)
 	}
 	if strings.Contains(strings.ToLower(server), "microsoft-iis") {
 		a.info.Hints = append(a.info.Hints, "windows")
 	}
+	a.runHTTPProbes(overTLS, resp, body)
 }
 
-// docker checks the Docker Engine API (plain TCP 2375).
-func (a *analyzer) docker() bool {
-	c, err := a.dial()
-	if err != nil {
+func isHTTPRedirect(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+func (a *analyzer) sameHTTPHost(target *url.URL) bool {
+	if !strings.EqualFold(target.Scheme, "http") {
 		return false
 	}
-	defer c.Close()
-	resp, body, err := httpGet(c, a.ip.String(), "/version", a.o.ReadTimeout)
-	if err != nil {
+	targetPort := target.Port()
+	if targetPort == "" {
+		targetPort = "80"
+	}
+	if targetPort != strconv.Itoa(a.port) {
 		return false
 	}
-	var v struct {
-		Version    string `json:"Version"`
-		APIVersion string `json:"ApiVersion"`
-		Os         string `json:"Os"`
+	targetHost := target.Hostname()
+	if strings.EqualFold(targetHost, a.ip.String()) {
+		return true
 	}
-	if resp.StatusCode != 200 || json.Unmarshal(body, &v) != nil || v.APIVersion == "" {
-		return false
+	if hn := strings.TrimSpace(a.o.Hostname); hn != "" && strings.EqualFold(targetHost, hn) {
+		return true
 	}
-	a.res.Service.Name, a.res.Service.Product, a.res.Service.Version = "docker", "Docker Engine API", v.Version
-	a.res.Service.CPE = appendCPE(a.res.Service.CPE, makeCPE("a", "docker", "docker", v.Version))
-	a.finding(checks.DockerAPINoAuth, fmt.Sprintf("GET /version answered Docker %s (API %s) without authentication.", v.Version, v.APIVersion))
-	return true
+	return false
+}
+
+// checkHTTPCleartextLogin checks plain-HTTP pages for password forms, following
+// up to 3 same-host HTTP redirects and stopping immediately on HTTPS or
+// cross-host redirects.
+func (a *analyzer) checkHTTPCleartextLogin(resp *http.Response, body []byte) {
+	curPath := "/"
+	curResp := resp
+	curBody := body
+
+	for hops := 0; hops < 3; hops++ {
+		if !isHTTPRedirect(curResp.StatusCode) {
+			break
+		}
+		loc := strings.TrimSpace(curResp.Header.Get("Location"))
+		if loc == "" {
+			return
+		}
+		baseURL := &url.URL{Scheme: "http", Host: a.httpHost(false), Path: curPath}
+		locURL, err := url.Parse(loc)
+		if err != nil {
+			return
+		}
+		target := baseURL.ResolveReference(locURL)
+		if strings.EqualFold(target.Scheme, "https") {
+			return
+		}
+		if !a.sameHTTPHost(target) {
+			return
+		}
+		nextPath := target.RequestURI()
+		if nextPath == "" {
+			nextPath = "/"
+		}
+		if a.ctx.Err() != nil {
+			return
+		}
+		c, err := a.dial()
+		if err != nil {
+			return
+		}
+		nextResp, nextBody, err := httpGet(c, a.httpHost(false), nextPath, a.o.ReadTimeout)
+		c.Close()
+		if err != nil {
+			return
+		}
+		curPath = nextPath
+		curResp = nextResp
+		curBody = nextBody
+	}
+
+	if !isHTTPRedirect(curResp.StatusCode) && passwordRe.Match(curBody) {
+		a.finding(checks.HTTPCleartextLogin, fmt.Sprintf("The page %s served over HTTP contains a password input field.", curPath))
+	}
 }
 
 // httpOverTLS runs the HTTP probe inside an already established TLS session.
-func (a *analyzer) httpOverTLS(tc *tls.Conn) {
-	resp, body, err := httpGet(tc, a.ip.String(), "/", a.o.ReadTimeout)
+func (a *analyzer) httpOverTLS(tc *tls.Conn) bool {
+	resp, body, err := httpGet(tc, a.httpHost(true), "/", a.o.ReadTimeout)
 	if err != nil {
-		return
+		return false
 	}
 	a.analyzeHTTP(resp, body, true)
+	return true
 }

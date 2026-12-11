@@ -1,0 +1,221 @@
+banner_rules:
+  # SSH
+  - regex: 'OpenSSH_for_Windows_([0-9][\w.]*)'
+    product: "OpenSSH for Windows"
+    part: a
+    vendor: microsoft
+    cpe_product: openssh
+    service: ssh
+  - regex: 'OpenSSH_([0-9][\w.]*)'
+    product: "OpenSSH"
+    part: a
+    vendor: openbsd
+    cpe_product: openssh
+    service: ssh
+  - regex: 'dropbear_([0-9][\w.]*)'
+    product: "Dropbear SSH"
+    part: a
+    vendor: dropbear_ssh_project
+    cpe_product: dropbear_ssh
+    service: ssh
+  - regex: 'libssh[_-]([0-9][\w.]*)'
+    product: "libssh"
+    part: a
+    vendor: libssh
+    cpe_product: libssh
+    service: ssh
+  - regex: 'ROSSSH'
+    product: "MikroTik RouterOS sshd"
+    part: a
+    service: ssh
+  - regex: 'Cisco-([0-9][\w.]*)'
+    product: "Cisco SSH"
+    part: a
+    service: ssh
+  # FTP
+  - regex: 'vsFTPd ([0-9][\w.]*)'
+    product: "vsftpd"
+    part: a
+    vendor: vsftpd_project
+    cpe_product: vsftpd
+    service: ftp
+  - regex: 'ProFTPD ([0-9][\w.]*)'
+    product: "ProFTPD"
+    part: a
+    vendor: proftpd
+    cpe_product: proftpd
+    service: ftp
+  - regex: 'Pure-FTPd'
+    product: "Pure-FTPd"
+    part: a
+    service: ftp
+  - regex: 'FileZilla Server(?: version)? ([0-9][\w.]*)'
+    product: "FileZilla Server"
+    part: a
+    vendor: filezilla-project
+    cpe_product: filezilla_server
+    service: ftp
+  - regex: 'Microsoft FTP Service'
+    product: "Microsoft FTP Service"
+    part: a
+    service: ftp
+  # mail
+  - regex: 'Exim ([0-9][\w.]*)'
+    product: "Exim"
+    part: a
+    vendor: exim
+    cpe_product: exim
+    service: smtp
+  - regex: 'Sendmail ([0-9][\w./]*)'
+    product: "Sendmail"
+    part: a
+    vendor: sendmail
+    cpe_product: sendmail
+    service: smtp
+  - regex: 'Postfix'
+    product: "Postfix"
+    part: a
+    service: smtp
+  - regex: 'Microsoft ESMTP MAIL Service'
+    product: "Microsoft Exchange SMTP"
+    part: a
+    service: smtp
+  - regex: 'Dovecot'
+    product: "Dovecot"
+    part: a
+  # web servers (Server header)
+  - regex: 'Apache/([0-9][\w.]*)'
+    product: "Apache httpd"
+    part: a
+    vendor: apache
+    cpe_product: http_server
+    service: http
+  - regex: 'nginx/([0-9][\w.]*)'
+    product: "nginx"
+    part: a
+    vendor: f5
+    cpe_product: nginx
+    service: http
+  - regex: 'openresty/([0-9][\w.]*)'
+    product: "OpenResty"
+    part: a
+    vendor: openresty
+    cpe_product: openresty
+    service: http
+  - regex: 'Microsoft-IIS/([0-9][\w.]*)'
+    product: "Microsoft IIS"
+    part: a
+    vendor: microsoft
+    cpe_product: internet_information_services
+    service: http
+  - regex: 'lighttpd/([0-9][\w.]*)'
+    product: "lighttpd"
+    part: a
+    vendor: lighttpd
+    cpe_product: lighttpd
+    service: http
+  - regex: 'Jetty\(([0-9][\w.]*)'
+    product: "Jetty"
+    part: a
+    vendor: eclipse
+    cpe_product: jetty
+    service: http
+  - regex: 'Apache Tomcat/([0-9][\w.]*)'
+    product: "Apache Tomcat"
+    part: a
+    vendor: apache
+    cpe_product: tomcat
+    service: http
+  - regex: 'Caddy'
+    product: "Caddy"
+    part: a
+    service: http
+  - regex: 'Werkzeug/([0-9][\w.]*)'
+    product: "Werkzeug"
+    part: a
+    vendor: palletsprojects
+    cpe_product: werkzeug
+    service: http
+  - regex: 'gunicorn/([0-9][\w.]*)'
+    product: "gunicorn"
+    part: a
+    vendor: gunicorn
+    cpe_product: gunicorn
+    service: http
+  - regex: 'Kestrel'
+    product: "Kestrel"
+    part: a
+    service: http
+  - regex: 'GoAhead-Webs'
+    product: "GoAhead WebServer"
+    part: a
+    service: http
+  - regex: 'Boa/([0-9][\w.]*)'
+    product: "Boa"
+    part: a
+    vendor: boa
+    cpe_product: boa
+    service: http
+  - regex: 'mini_httpd/([0-9][\w.]*)'
+    product: "mini_httpd"
+    part: a
+    vendor: acme
+    cpe_product: mini_httpd
+    service: http
+  - regex: 'thttpd/([0-9][\w.]*)'
+    product: "thttpd"
+    part: a
+    vendor: acme
+    cpe_product: thttpd
+    service: http
+  - regex: 'Microsoft-HTTPAPI/([0-9][\w.]*)'
+    product: "Microsoft HTTPAPI"
+    part: a
+    service: http
+  # components that appear alongside the server
+  - regex: 'OpenSSL/([0-9][\w.]*)'
+    product: "OpenSSL"
+    part: a
+    vendor: openssl
+    cpe_product: openssl
+  - regex: 'PHP/([0-9][\w.]*)'
+    product: "PHP"
+    part: a
+    vendor: php
+    cpe_product: php
+  - regex: 'mod_ssl/([0-9][\w.]*)'
+    product: "mod_ssl"
+    part: a
+    vendor: modssl
+    cpe_product: mod_ssl
+  - regex: 'Phusion_Passenger/([0-9][\w.]*)'
+    product: "Phusion Passenger"
+    part: a
+    vendor: phusion
+    cpe_product: passenger
+
+os_hints:
+  - ubuntu
+  - debian
+  - centos
+  - "red hat"
+  - rocky
+  - almalinux
+  - fedora
+  - freebsd
+  - windows
+  - raspbian
+  - synology
+  - qnap
+  - mikrotik
+  - cisco
+
+snmp_products:
+  - regex: 'Cisco IOS.*Version ([0-9][\w.()]*)'
+    part: o
+    vendor: cisco
+    cpe_product: ios
+  - regex: 'NX-OS.*Version ([0-9][\w.()]*)'
+    part: o
+    vendor: cisco
+    cpe_product: nx-os
