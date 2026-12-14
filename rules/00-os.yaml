@@ -1,0 +1,142 @@
+os:
+  windows_builds:
+    - major: 10
+      min_build: 26100
+      name: "Windows 11 24H2 / Server 2025"
+    - major: 10
+      min_build: 22631
+      name: "Windows 11 23H2"
+    - major: 10
+      min_build: 22621
+      name: "Windows 11 22H2"
+    - major: 10
+      min_build: 22000
+      name: "Windows 11 21H2"
+    - major: 10
+      min_build: 20348
+      name: "Windows Server 2022"
+    - major: 10
+      min_build: 19041
+      name: "Windows 10 2004+"
+    - major: 10
+      min_build: 17763
+      name: "Windows 10 1809 / Server 2019"
+    - major: 10
+      min_build: 14393
+      name: "Windows 10 1607 / Server 2016"
+    - major: 10
+      min_build: 0
+      name: "Windows 10"
+    - major: 6
+      minor: 3
+      name: "Windows 8.1 / Server 2012 R2"
+    - major: 6
+      minor: 2
+      name: "Windows 8 / Server 2012"
+    - major: 6
+      minor: 1
+      name: "Windows 7 / Server 2008 R2"
+    - major: 6
+      minor: 0
+      name: "Windows Vista / Server 2008"
+    - major: 5
+      minor: 2
+      name: "Windows Server 2003"
+    - major: 5
+      minor: 1
+      name: "Windows XP"
+
+  snmp_sysdescr:
+    - contains: ["NX-OS"]
+      name: "Cisco NX-OS"
+      family: "Network"
+      device_type: "network"
+      confidence: 90
+    - contains: ["Cisco Adaptive Security", "Adaptive Security"]
+      name: "Cisco ASA"
+      family: "Network"
+      device_type: "network"
+      confidence: 90
+    - regex: 'Cisco IOS.*Version ([0-9][\w.()]*)'
+      name: "Cisco IOS $1"
+      family: "Network"
+      device_type: "network"
+      confidence: 90
+    - contains: ["Cisco IOS"]
+      name: "Cisco IOS"
+      family: "Network"
+      device_type: "network"
+      confidence: 90
+    - contains_any: ["routeros"]
+      name: "MikroTik RouterOS"
+      family: "Network"
+      device_type: "network"
+      confidence: 90
+    - contains_any: ["fortigate", "fortios"]
+      name: "Fortinet FortiOS"
+      family: "Network"
+      device_type: "firewall"
+      confidence: 90
+    - contains_any: ["junos"]
+      name: "Juniper Junos"
+      family: "Network"
+      device_type: "network"
+      confidence: 90
+    - contains_any: ["jetdirect", "printer"]
+      name: "{{raw}}"
+      family: "Printer"
+      device_type: "printer"
+      confidence: 85
+    - regex: 'Software: Windows Version ([0-9.]+) \(Build ([0-9]+)'
+      name: "Windows $1 (build $2)"
+      family: "Windows"
+      device_type: "server"
+      confidence: 85
+    - regex: 'Linux \S+ ([0-9]+\.[0-9]+[\w.\-]*)'
+      name: "Linux $1"
+      family: "Linux"
+      device_type: "server"
+      confidence: 85
+
+  hint_rules:
+    - hints: ["ot"]
+      exact: true
+      name: "Industrial controller"
+      family: "OT"
+      device_type: "ot"
+      confidence: 60
+    - hints: ["ubuntu"]
+      name: "Ubuntu Linux"
+      family: "Linux"
+      device_type: "server"
+      confidence: 75
+    - hints: ["debian", "raspbian"]
+      name: "Debian Linux"
+      family: "Linux"
+      device_type: "server"
+      confidence: 75
+    - hints: ["centos", "red hat", "rocky", "almalinux", "fedora"]
+      name: "Red Hat family Linux"
+      family: "Linux"
+      device_type: "server"
+      confidence: 70
+    - hints: ["freebsd"]
+      name: "FreeBSD"
+      family: "Unix"
+      device_type: "server"
+      confidence: 70
+    - hints: ["mikrotik"]
+      name: "MikroTik RouterOS"
+      family: "Network"
+      device_type: "network"
+      confidence: 70
+    - hints: ["synology", "qnap"]
+      name: "NAS (Linux)"
+      family: "Linux"
+      device_type: "storage"
+      confidence: 65
+    - hints: ["windows"]
+      name: "Windows"
+      family: "Windows"
+      device_type: "server"
+      confidence: 70

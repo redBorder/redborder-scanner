@@ -1,0 +1,22 @@
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: vendor
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  exclusions:
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      - linters:
+          - errcheck
+        text: "Error return value of `.*(Close|Fprintf|Fprintln|Print|Println|Remove|RemoveAll|SetDeadline|SetReadDeadline|SetWriteDeadline)` is not checked"
