@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/url"
 	"strings"
+
+	"redborder-scanner/internal/ports"
 )
 
 // SpecVersion is the job format version this engine understands.
@@ -62,6 +64,8 @@ type Policy struct {
 	Rate             int  `json:"rate"` // new connections per second, whole scan
 	ConnectTimeoutMs int  `json:"connect_timeout_ms"`
 	ReadTimeoutMs    int  `json:"read_timeout_ms"`
+	HostTimeoutS     int  `json:"host_timeout_s"`
+	MaxDurationS     int  `json:"max_duration_s"`
 	SafeMode         bool `json:"safe_mode"` // fragile/OT networks: gentle, no intrusive probes
 }
 
@@ -121,6 +125,9 @@ func (j *Job) Validate() error {
 		if strings.TrimSpace(j.Policy.Ports) == "" {
 			return errors.New("port_scope custom needs ports")
 		}
+		if _, err := ports.Parse(j.Policy.Ports); err != nil {
+			return fmt.Errorf("invalid ports: %w", err)
+		}
 	default:
 		return fmt.Errorf("unknown port_scope %q", j.Policy.PortScope)
 	}
@@ -155,4 +162,6 @@ func (p *Policy) applyDefaults() {
 	}
 	p.ConnectTimeoutMs = clamp(p.ConnectTimeoutMs, 1500, 30000)
 	p.ReadTimeoutMs = clamp(p.ReadTimeoutMs, 3000, 60000)
+	p.HostTimeoutS = clamp(p.HostTimeoutS, 0, 3600)
+	p.MaxDurationS = clamp(p.MaxDurationS, 0, 86400)
 }

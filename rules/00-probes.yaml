@@ -1,0 +1,188 @@
+probes:
+  - id: elasticsearch-unauth
+    protocol: http_any
+    ports: []
+    method: GET
+    path: /
+    match:
+      status: [200]
+      body_contains: ["cluster_name"]
+      body_regex: '(?s)"version"\s*:\s*\{[^}]*"number"\s*:\s*"([^"]+)"'
+    service:
+      name: elasticsearch
+      product: Elasticsearch
+      cpe:
+        part: a
+        vendor: elastic
+        product: elasticsearch
+    finding:
+      check_id: RBS-1302
+      evidence: "GET / returned Elasticsearch {{version}} without credentials."
+
+  - id: docker-api-unauth
+    protocol: http
+    ports: [2375]
+    method: GET
+    path: /version
+    match:
+      status: [200]
+      body_contains: ["ApiVersion"]
+      body_regex: '"Version"\s*:\s*"([^"]+)"'
+    service:
+      name: docker
+      product: "Docker Engine API"
+      cpe:
+        part: a
+        vendor: docker
+        product: docker
+    finding:
+      check_id: RBS-1303
+      evidence: "GET /version answered Docker {{version}} without authentication."
+
+  - id: docker-tls-unauth
+    protocol: https
+    ports: [2376]
+    method: GET
+    path: /version
+    match:
+      status: [200]
+      body_contains: ["ApiVersion"]
+      body_regex: '"Version"\s*:\s*"([^"]+)"'
+    service:
+      name: docker
+      product: "Docker Engine API"
+      cpe:
+        part: a
+        vendor: docker
+        product: docker
+    finding:
+      check_id: RBS-1303
+      evidence: "HTTPS GET /version answered Docker {{version}} without client certificate authentication."
+
+  - id: etcd-unauth
+    protocol: http_any
+    ports: [2379]
+    method: GET
+    path: /version
+    match:
+      status: [200]
+      body_contains: ["etcdserver"]
+      body_regex: '"etcdserver"\s*:\s*"([^"]+)"'
+    service:
+      name: etcd
+      product: etcd
+      cpe:
+        part: a
+        vendor: etcd
+        product: etcd
+    finding:
+      check_id: RBS-1308
+      evidence: "GET /version answered etcd {{version}} without authentication."
+
+  - id: kubelet-https-unauth
+    protocol: https
+    ports: [10250]
+    method: GET
+    path: /pods
+    match:
+      status: [200]
+      body_contains: ["PodList"]
+    service:
+      name: kubelet
+      product: "Kubernetes Kubelet"
+    finding:
+      check_id: RBS-1307
+      evidence: "HTTPS GET /pods returned PodList without authentication."
+
+  - id: kubelet-http-unauth
+    protocol: http
+    ports: [10255]
+    method: GET
+    path: /pods
+    match:
+      status: [200]
+      body_contains: ["PodList"]
+    service:
+      name: kubelet
+      product: "Kubernetes Kubelet"
+    finding:
+      check_id: RBS-1307
+      evidence: "HTTP GET /pods returned PodList without authentication."
+
+  - id: redis-noauth
+    protocol: tcp
+    ports: [6379]
+    send: "INFO server\r\n"
+    match:
+      body_contains: ["redis_version:"]
+      body_regex: 'redis_version:([^\r\n]+)'
+    service:
+      name: redis
+      product: Redis
+      cpe:
+        part: a
+        vendor: redis
+        product: redis
+    os_hint_regex: 'os:([^\r\n]+)'
+    finding:
+      check_id: RBS-1301
+      evidence: "INFO answered without authentication (redis_version {{version}})."
+
+  - id: memcached-tcp-exposed
+    protocol: tcp
+    ports: [11211]
+    send: "version\r\n"
+    match:
+      body_prefix: "VERSION "
+      body_regex: '^VERSION ([^\r\n]+)'
+    service:
+      name: memcached
+      product: memcached
+      cpe:
+        part: a
+        vendor: memcached
+        product: memcached
+    finding:
+      check_id: RBS-1304
+      evidence: "The 'version' command answered VERSION {{version}} without authentication."
+
+  - id: memcached-udp-exposed
+    protocol: udp
+    ports: [11211]
+    send_hex: "000100000001000076657273696f6e0d0a"
+    match:
+      body_contains: ["VERSION "]
+      body_regex: 'VERSION ([^\r\n]+)'
+    service:
+      name: memcached
+      product: memcached
+    finding:
+      check_id: RBS-1405
+      evidence: "The memcached UDP listener answered the 'version' command."
+
+  - id: ssdp-udp-exposed
+    protocol: udp
+    ports: [1900]
+    send: "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"
+    match:
+      body_regex: '(?i)^(HTTP/1\.|NOTIFY )'
+    service:
+      name: ssdp
+    finding:
+      check_id: RBS-1404
+      evidence: "SSDP answer received."
+
+  - id: bacnet-udp-exposed
+    protocol: udp
+    ports: [47808]
+    safe_skip: true
+    send_hex: "810a000c0120ffff00ff1008"
+    match:
+      prefix_hex: "81"
+    service:
+      name: bacnet
+      product: "BACnet/IP"
+    os_hint: "ot"
+    finding:
+      check_id: RBS-1601
+      evidence: "A BACnet Who-Is request got an I-Am answer."
