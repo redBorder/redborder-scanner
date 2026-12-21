@@ -227,8 +227,8 @@ func handleReply(r probeReply, st map[netip.Addr]*traceState, answered map[netip
 	if sent, ok := s.sent[r.seq]; ok && !r.at.IsZero() {
 		hop.RTTMs = math.Round(float64(r.at.Sub(sent).Microseconds())/10) / 100
 	}
-	switch {
-	case rttl == ttl:
+	switch rttl {
+	case ttl:
 		if s.done || answered[r.target] || len(s.tr.Hops) != ttl-1 {
 			return
 		}
