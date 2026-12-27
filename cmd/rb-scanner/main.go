@@ -406,8 +406,15 @@ func cmdStart(_ []string) error {
 			fmt.Fprintf(logFile, "rb-scanner: %v\n", err)
 			return err
 		}
+		logStart := fileSize(logPath)
 		out, err := systemctl("--no-block", "start", unit)
 		if err == nil {
+			// a run that cannot even read its job (wrong unit user...) dies
+			// before it can tell the webui: report it here, or the run would
+			// stay dispatched until the webui gives up on it
+			if msg := startFailure(filepath.Join(dir, "pid"), logPath, logStart, startWatch); msg != "" {
+				return fmt.Errorf("%s did not start: %s", unit, msg)
+			}
 			started = true
 			printJSON(map[string]any{"ok": true, "started": true, "unit": unit, "run_id": j.RunID,
 				"engine_version": version.Version, "log": logPath})
@@ -444,6 +451,69 @@ func cmdStart(_ []string) error {
 	_ = cmd.Process.Release()
 	printJSON(map[string]any{"ok": true, "started": true, "pid": pid, "run_id": j.RunID, "engine_version": version.Version, "log": logPath})
 	return nil
+}
+
+// startWatch is how long "start" watches a new run unit for an early death.
+var startWatch = 3 * time.Second
+
+func fileSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// startFailure waits until the run has read its job (it writes its pidfile)
+// or has died, for up to watch. It returns the error the run wrote to its log
+// after offset ({"ok":false,"error":...}), or "" when it started or when
+// nothing is known yet.
+func startFailure(pidPath, logPath string, offset int64, watch time.Duration) string {
+	deadline := time.Now().Add(watch)
+	for {
+		if _, err := os.Stat(pidPath); err == nil {
+			return ""
+		}
+		if msg := runError(logPath, offset); msg != "" {
+			return msg
+		}
+		if time.Now().After(deadline) {
+			return ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// runError is the error of the last {"ok":false,"error":...} line written to
+// the log after offset.
+func runError(logPath string, offset int64) string {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return ""
+	}
+	msg := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var res struct {
+			OK    *bool  `json:"ok"`
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(line), &res) == nil && res.OK != nil && !*res.OK && res.Error != "" {
+			msg = res.Error
+		}
+	}
+	return msg
 }
 
 func cmdRun(args []string) error {
