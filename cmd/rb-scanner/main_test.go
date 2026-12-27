@@ -668,3 +668,58 @@ func TestCmdDebugAndResolveLogLevel(t *testing.T) {
 		t.Fatal("expected error for extra args")
 	}
 }
+
+func TestStartFailure(t *testing.T) {
+	dir := t.TempDir()
+	pidPath := filepath.Join(dir, "pid")
+	logPath := filepath.Join(dir, "run-1.log")
+
+	// lines of an earlier start of the same run are not this start
+	old := `{"error":"an older error","ok":false}` + "\n"
+	if err := os.WriteFile(logPath, []byte(old), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	offset := int64(len(old))
+
+	// nothing new: started as far as we know, once the watch ends
+	if msg := startFailure(pidPath, logPath, offset, 200*time.Millisecond); msg != "" {
+		t.Fatalf("no news: got %q, want no error", msg)
+	}
+
+	// the run died before reading its job
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("rb-scanner: some text\n" + `{"error":"open /var/lib/rb-scanner/runs/1/job.json: permission denied","ok":false}` + "\n")
+	_ = f.Close()
+	if msg := startFailure(pidPath, logPath, offset, 2*time.Second); !strings.Contains(msg, "permission denied") {
+		t.Fatalf("dead run: got %q, want the permission error", msg)
+	}
+
+	// the run read its job (pidfile): started, whatever the log says
+	if err := os.WriteFile(pidPath, []byte("123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if msg := startFailure(pidPath, logPath, offset, 2*time.Second); msg != "" {
+		t.Fatalf("started run: got %q, want no error", msg)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("a started run should not wait for the whole watch")
+	}
+}
+
+func TestRunErrorIgnoresSuccessAndText(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "run.log")
+	content := "plain text\n" + `{"ok":true,"started":true}` + "\n" + `{"ok":false}` + "\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if msg := runError(logPath, 0); msg != "" {
+		t.Fatalf("got %q, want no error", msg)
+	}
+	if msg := runError(filepath.Join(t.TempDir(), "missing.log"), 0); msg != "" {
+		t.Fatalf("missing log: got %q", msg)
+	}
+}
