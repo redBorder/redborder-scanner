@@ -26,6 +26,7 @@ import (
 	"redborder-scanner/internal/portscan"
 	"redborder-scanner/internal/report"
 	"redborder-scanner/internal/rules"
+	"redborder-scanner/internal/topology"
 )
 
 type fakePoster struct {
@@ -1616,5 +1617,91 @@ func TestRunLoggingInfoAndDebug(t *testing.T) {
 	debugLogs := runOnce(true)
 	if !strings.Contains(debugLogs, "[debug] host 192.0.2.42 up (icmp, rtt=2ms) hostname=\"app1.local\" os=\"Linux\" role=\"server\" services=1 findings=0") {
 		t.Fatalf("expected per-host [debug] line in debug mode, got:\n%s", debugLogs)
+	}
+}
+
+func TestRunTopologyEvent(t *testing.T) {
+	oldCollect, oldMACs := collectTopologyFn, neighbourMACsFn
+	t.Cleanup(func() { collectTopologyFn, neighbourMACsFn = oldCollect, oldMACs })
+	neighbourMACsFn = func() map[netip.Addr]string { return map[netip.Addr]string{} }
+	var gotHosts []topology.Host
+	var gotRate int
+	collectTopologyFn = func(_ context.Context, hosts []topology.Host, _ map[netip.Addr]string, o topology.Options) report.Topology {
+		gotHosts, gotRate = hosts, o.Rate
+		return report.Topology{TraceMethod: topology.MethodNone, Subnets: []report.Subnet{{Prefix: "127.0.0.0/8", Hosts: []string{"127.0.0.1"}}}}
+	}
+	port := listen(t, "SSH-2.0-OpenSSH_9.6\r\n")
+
+	// off: no topology phase
+	f := &fakePoster{}
+	Run(context.Background(), testJob(strconv.Itoa(port)), f, log.New(io.Discard, "", 0))
+	for _, e := range f.events {
+		if e == "topology" {
+			t.Fatalf("topology sent without the policy: %v", f.events)
+		}
+	}
+	if gotHosts != nil {
+		t.Fatal("collect called without the policy")
+	}
+
+	// on: after the hosts, before finish
+	var topo report.Topology
+	f = &fakePoster{}
+	events := []string{}
+	var mu sync.Mutex
+	f.onPost = func(ctx context.Context, event string, body any) (*report.Reply, error) {
+		mu.Lock()
+		events = append(events, event)
+		if b, ok := body.(report.Topology); ok {
+			topo = b
+		}
+		mu.Unlock()
+		return &report.Reply{}, nil
+	}
+	j := testJob(strconv.Itoa(port))
+	j.Policy.Topology = true
+	j.Policy.Rate = 5000
+	fin := Run(context.Background(), j, f, log.New(io.Discard, "", 0))
+	if fin.Status != report.StatusCompleted {
+		t.Fatalf("finish %+v", fin)
+	}
+	if len(gotHosts) != 1 || gotHosts[0].Addr != netip.MustParseAddr("127.0.0.1") || gotRate != topology.DefaultRate {
+		t.Fatalf("collect: hosts=%+v rate=%d", gotHosts, gotRate)
+	}
+	iTopo, iHosts, iFinish := -1, -1, -1
+	for i, e := range events {
+		switch e {
+		case "topology":
+			iTopo = i
+		case "hosts":
+			iHosts = i
+		case "finish":
+			iFinish = i
+		}
+	}
+	if iTopo < 0 || iHosts > iTopo || iFinish < iTopo || len(topo.Subnets) != 1 {
+		t.Fatalf("events %v topology %+v", events, topo)
+	}
+}
+
+func TestRunTopologyEventFailureDoesNotFailRun(t *testing.T) {
+	oldCollect, oldMACs := collectTopologyFn, neighbourMACsFn
+	t.Cleanup(func() { collectTopologyFn, neighbourMACsFn = oldCollect, oldMACs })
+	neighbourMACsFn = func() map[netip.Addr]string { return nil }
+	collectTopologyFn = func(context.Context, []topology.Host, map[netip.Addr]string, topology.Options) report.Topology {
+		return report.Topology{TraceMethod: topology.MethodNone}
+	}
+	port := listen(t, "SSH-2.0-OpenSSH_9.6\r\n")
+	f := &fakePoster{}
+	f.onPost = func(ctx context.Context, event string, body any) (*report.Reply, error) {
+		if event == "topology" {
+			return nil, errors.New("topology: webui answered 404")
+		}
+		return &report.Reply{}, nil
+	}
+	j := testJob(strconv.Itoa(port))
+	j.Policy.Topology = true
+	if fin := Run(context.Background(), j, f, log.New(io.Discard, "", 0)); fin.Status != report.StatusCompleted {
+		t.Fatalf("an older webui without the event must not fail the run: %+v", fin)
 	}
 }

@@ -96,7 +96,7 @@ runs jobs as detached child processes instead.
     "service_detection": true, "active_checks": false, "snmp_communities": [],
     "safe_mode": false, "max_hosts": 32, "max_checks_per_host": 64, "rate": 1000,
     "connect_timeout_ms": 1500, "read_timeout_ms": 3000,
-    "host_timeout_s": 0, "max_duration_s": 0
+    "host_timeout_s": 0, "max_duration_s": 0, "topology": false
   }
 }
 ```
@@ -110,6 +110,8 @@ runs jobs as detached child processes instead.
 * `active_checks` enables the intrusive checks (anonymous FTP login, default
   SNMP communities). `safe_mode` disables them, lowers rate and parallelism and
   only reads banners on OT ports.
+* `topology` adds a last phase that maps how the live hosts are reached
+  (layer 3) and sends it in the `topology` event: see below.
 * Targets: addresses, CIDR (/16 or smaller for IPv4, /112 for IPv6), ranges and
   names, up to 65536 addresses.
 
@@ -124,9 +126,34 @@ is asked to. Network errors, 5xx and 429 are retried with backoff.
 | `started`  | `engine_version`, `scanner_hostname`, `hosts_total`                   |
 | `progress` | `phase`, `progress` (0-100), `hosts_total`, `hosts_done`, `hosts_up`  |
 | `hosts`    | `hosts`: up to 25 hosts with `services` (port, protocol, name, product, version, `cpe`, banner, tls, extra) and `findings` (check_id, title, severity 0-4, cvss, port, protocol, family, description, solution, evidence, references, cves) |
+| `topology` | only with `policy.topology`, after the last `hosts` batch: `scanner` (`hostname`, `interfaces` with `name`, `mac`, `addrs` in CIDR, `routes` with `dst`, `gateway`, `gateway_mac`, `interface`, `metric`), `trace_method` (`icmp`, `unavailable`, `none`) and `subnets` (`prefix`, `source`, `interface`, `next_hop`, `gateway`, `hosts`, `trace` with `target`, `reached` and `hops`: `ttl`, `ip`, `rtt_ms`, `from_route`, `unreachable`) |
 | `finish`   | `status` (`completed`, `failed`, `canceled`), `error`, `hosts_total`, `hosts_up`, `duration_seconds` |
 
 Severities: 0 info, 1 low, 2 medium, 3 high, 4 critical (CVSS bands).
+
+## Topology
+
+With `policy.topology` the engine describes how the live hosts are reached,
+so the webui can draw a layer 3 map:
+
+* The scanner interfaces and routing table (`/proc/net/route`,
+  `/proc/net/ipv6_route`), with the MAC of the gateways from the neighbour
+  table.
+* The live hosts grouped in subnets: the real prefix of a scanner interface
+  when they are on it (`connected`, no router in between), otherwise a /24
+  (IPv4) or /64 (IPv6) around them (`guessed`).
+* One ICMP echo traceroute per remote subnet (to a host that answered ICMP
+  during discovery when there is one), at most 1,024 subnets. The traces
+  run TTL by TTL at up to 100 probes per second (routers rate limit their
+  "time exceeded" answers), with 3 attempts per hop, and stop at the target,
+  at a router answering unreachable or after 5 silent hops. The first hop is
+  taken from the route (`from_route`) instead of being probed. `gateway` is
+  the last router before the subnet.
+
+The traces need raw ICMP sockets (`CAP_NET_RAW`, granted by the systemd
+unit): without them `trace_method` is `unavailable` and the subnets only
+carry the `next_hop` of their route. An older webui that does not know the
+event answers an error that is logged and does not fail the run.
 
 ## Running it on a proxy
 
