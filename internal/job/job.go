@@ -67,6 +67,11 @@ type Policy struct {
 	HostTimeoutS     int  `json:"host_timeout_s"`
 	MaxDurationS     int  `json:"max_duration_s"`
 	SafeMode         bool `json:"safe_mode"` // fragile/OT networks: gentle, no intrusive probes
+
+	// Topology sends a "topology" event at the end of the run: the scanner
+	// interfaces and routes, the subnets of the live hosts and a traceroute
+	// to each remote subnet.
+	Topology bool `json:"topology"`
 }
 
 // Limits that protect the engine from oversized jobs.

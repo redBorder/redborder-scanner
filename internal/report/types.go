@@ -107,6 +107,78 @@ type HostsBatch struct {
 	Hosts []Host `json:"hosts"`
 }
 
+// Topology is sent once, after the last hosts and before finish, when the
+// policy asks for it: the networks of the scanner and, for every subnet
+// with live hosts, how it is reached (a traceroute to one of its hosts).
+type Topology struct {
+	Scanner ScannerNetwork `json:"scanner"`
+	// icmp: traceroutes ran; unavailable: no raw sockets (CAP_NET_RAW), the
+	// subnets only carry the next hop of their route.
+	TraceMethod string   `json:"trace_method"`
+	Subnets     []Subnet `json:"subnets"`
+}
+
+// ScannerNetwork describes the machine the scanner runs on.
+type ScannerNetwork struct {
+	Hostname   string         `json:"hostname"`
+	Interfaces []NetInterface `json:"interfaces"`
+	Routes     []Route        `json:"routes"`
+}
+
+// NetInterface is an up, non loopback interface of the scanner.
+type NetInterface struct {
+	Name  string   `json:"name"`
+	MAC   string   `json:"mac,omitempty"`
+	Addrs []string `json:"addrs"` // CIDR, e.g. 192.168.1.10/24
+}
+
+// Route is an entry of the scanner routing table.
+type Route struct {
+	Dst        string `json:"dst"`               // CIDR, 0.0.0.0/0 and ::/0 are the default routes
+	Gateway    string `json:"gateway,omitempty"` // empty: directly connected
+	GatewayMAC string `json:"gateway_mac,omitempty"`
+	Interface  string `json:"interface"`
+	Metric     int    `json:"metric"`
+}
+
+// Subnet groups the live hosts of one network.
+type Subnet struct {
+	Prefix string `json:"prefix"`
+	// connected: a network of a scanner interface (its real prefix, no
+	// router in between); guessed: a /24 (IPv4) or /64 (IPv6) around remote
+	// hosts.
+	Source    string `json:"source"`
+	Interface string `json:"interface,omitempty"` // scanner interface it is reached through
+	// NextHop is the gateway of the scanner route to the subnet (empty when
+	// connected). Gateway is the last router before the subnet, from the
+	// trace (empty when unknown).
+	NextHop string   `json:"next_hop,omitempty"`
+	Gateway string   `json:"gateway,omitempty"`
+	Hosts   []string `json:"hosts"`
+	Trace   *Trace   `json:"trace,omitempty"`
+}
+
+// Trace is the path from the scanner to one host of a subnet.
+type Trace struct {
+	Target  string `json:"target"`
+	Reached bool   `json:"reached"`
+	Hops    []Hop  `json:"hops"` // hop i has TTL i+1; the target itself is the last hop when reached
+}
+
+// Hop is one TTL of a trace.
+type Hop struct {
+	TTL int    `json:"ttl"`
+	IP  string `json:"ip,omitempty"` // empty: no answer
+	// RTTMs is the round trip in milliseconds (0 when not measured).
+	RTTMs float64 `json:"rtt_ms,omitempty"`
+	// FromRoute: not probed, taken from the scanner routing table (the
+	// first hop is the gateway of the route).
+	FromRoute bool `json:"from_route,omitempty"`
+	// Unreachable: the router answered destination unreachable (a firewall
+	// or no route): the path ends here.
+	Unreachable bool `json:"unreachable,omitempty"`
+}
+
 // Finish ends the run.
 type Finish struct {
 	Status     string `json:"status"` // completed | failed | canceled

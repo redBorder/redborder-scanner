@@ -24,6 +24,7 @@ import (
 	"redborder-scanner/internal/portscan"
 	"redborder-scanner/internal/report"
 	"redborder-scanner/internal/rules"
+	"redborder-scanner/internal/topology"
 	"redborder-scanner/internal/version"
 )
 
@@ -51,6 +52,8 @@ var (
 	discoverySweepFn    = discovery.Sweep
 	reverseNameFn       = discovery.ReverseName
 	conntrackSafeRateFn = netutil.ConntrackSafeRate
+	collectTopologyFn   = topology.Collect
+	neighbourMACsFn     = discovery.NeighbourMACs
 )
 
 func discoveryChunkSize(total int) int {
@@ -192,8 +195,8 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 	discPorts := discoveryPortsFor(pack, len(addrs))
 	chunkSize := discoveryChunkSize(len(addrs))
 	rate := effectiveScanRate(j.Policy.Rate, len(addrs), max(len(portList), len(discPorts)), logger, j.RunID)
-	logger.Printf("run %d: config rate=%dpps chunk=%d discovery=%s tcp_ports=%d safe_mode=%v log_level=%s",
-		j.RunID, rate, chunkSize, describeDiscovery(j.Policy), len(discPorts), j.Policy.SafeMode, logLevelName)
+	logger.Printf("run %d: config rate=%dpps chunk=%d discovery=%s tcp_ports=%d safe_mode=%v topology=%v log_level=%s",
+		j.RunID, rate, chunkSize, describeDiscovery(j.Policy), len(discPorts), j.Policy.SafeMode, j.Policy.Topology, logLevelName)
 	lim := netutil.NewLimiter(rate)
 	hostLim := netutil.NewHostLimiter(perHostRate(j.Policy))
 	dialer := &netutil.Dialer{Limiter: lim, HostLimiter: hostLim, Timeout: time.Duration(j.Policy.ConnectTimeoutMs) * time.Millisecond}
@@ -315,6 +318,7 @@ func RunWithRules(parent context.Context, j *job.Job, pack *rules.Pack, client P
 		}
 	}
 	totalChunks := (len(addrs) + chunkSize - 1) / chunkSize
+	var liveHosts []topology.Host // for the topology
 loop:
 	for i := 0; i < len(addrs); i += chunkSize {
 		if ctx.Err() != nil {
@@ -358,6 +362,11 @@ loop:
 			ordered = append(ordered, a)
 		}
 		sort.Slice(ordered, func(x, y int) bool { return ordered[x].Less(ordered[y]) })
+		if j.Policy.Topology {
+			for _, a := range ordered {
+				liveHosts = append(liveHosts, topology.Host{Addr: a, ICMP: alive[a].Reason == "icmp"})
+			}
+		}
 
 		dispatchConnect := func(list []netip.Addr) bool {
 			for _, a := range list {
@@ -456,6 +465,9 @@ loop:
 	}
 	close(hostWork)
 	wg.Wait()
+	if j.Policy.Topology && ctx.Err() == nil {
+		sendTopology(ctx, st, liveHosts, j, client, cancel, logger)
+	}
 	cancelled := context.Cause(ctx)
 	cancel(nil)
 	<-bgDone
@@ -788,6 +800,40 @@ func sendProgress(ctx context.Context, st *state, client Poster, cancel context.
 	reply, err := client.Post(ctx, "progress", pr)
 	if err != nil {
 		logger.Printf("progress failed: %v", err)
+		return
+	}
+	if reply.Cancel {
+		cancel(ErrCanceled)
+	}
+}
+
+// sendTopology traces the subnets of the live hosts and sends the topology
+// event, after the hosts it refers to. A webui that does not know the event
+// (an older version) answers an error: it is only logged.
+func sendTopology(ctx context.Context, st *state, hosts []topology.Host, j *job.Job, client Poster, cancel context.CancelCauseFunc, logger *log.Logger) {
+	st.mu.Lock()
+	st.phase = "topology"
+	st.mu.Unlock()
+	start := time.Now()
+	topo := collectTopologyFn(ctx, hosts, neighbourMACsFn(), topology.Options{Rate: min(j.Policy.Rate, topology.DefaultRate)})
+	if ctx.Err() != nil {
+		return
+	}
+	traced := 0
+	for _, s := range topo.Subnets {
+		if s.Trace != nil {
+			traced++
+		}
+	}
+	logger.Printf("run %d: topology: %d subnets, %d traced (trace method %s) in %s",
+		j.RunID, len(topo.Subnets), traced, topo.TraceMethod, time.Since(start).Round(time.Millisecond))
+	// the hosts first: the topology refers to them
+	if err := flush(ctx, st, client, cancel, logger, true); err != nil || ctx.Err() != nil {
+		return
+	}
+	reply, err := client.Post(ctx, "topology", topo)
+	if err != nil {
+		logger.Printf("run %d: topology event failed: %v", j.RunID, err)
 		return
 	}
 	if reply.Cancel {
