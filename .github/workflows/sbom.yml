@@ -26,6 +26,7 @@ jobs:
 
       - name: Scan SBOM with Trivy
         run: |
+          trivy sbom --format json --output redborder-scanner-vulnerabilities.json redborder-scanner-sbom.spdx.json
           trivy sbom \
             --exit-code 1 \
             --severity CRITICAL,HIGH \
@@ -37,4 +38,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: redborder-scanner-sbom-spdx
-          path: redborder-scanner-sbom.spdx.json
+          path: |
+            redborder-scanner-sbom.spdx.json
+            redborder-scanner-vulnerabilities.json
