@@ -101,6 +101,8 @@ runs jobs as detached child processes instead.
 }
 ```
 
+* `insecure_tls`: do not verify the certificate of `callback_url`. Ignored once
+  the cookbook rb-common has checked that certificate on this sensor.
 * `port_scope`: `none` (discovery only), `common`, `well_known` (1-1024 +
   common), `all` or `custom` (`ports`, e.g. `22,80,8000-8100`).
 * `host_timeout_s`: per-host assessment timeout in seconds (optional, default

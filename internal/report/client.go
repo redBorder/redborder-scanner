@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -44,10 +47,26 @@ type Reply struct {
 	Error  string `json:"error"`
 }
 
-// NewClient builds a client for one run.
+// verifiedDir has one file per host of the manager whose certificate was valid
+// once in this sensor (cookbook rb-common creates them).
+var verifiedDir = "/etc/redborder/manager-tls"
+
+// hostVerified tells if the certificate of the host must always be verified.
+func hostVerified(callbackURL string) bool {
+	u, err := url.Parse(callbackURL)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(verifiedDir, u.Hostname()))
+	return err == nil
+}
+
+// NewClient builds a client for one run. insecureTLS is ignored when the
+// certificate of the host is already known to be valid.
 func NewClient(callbackURL, token string, insecureTLS bool) *Client {
+	insecureTLS = insecureTLS && !hostVerified(callbackURL)
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecureTLS} //nolint:gosec // cluster-internal self-signed certificate, opt-in per job
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecureTLS} //nolint:gosec // only until rb-common checks the certificate, opt-in per job
 	return &Client{
 		base:  strings.TrimRight(callbackURL, "/"),
 		token: token,

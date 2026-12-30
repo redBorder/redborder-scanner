@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -281,5 +283,37 @@ func TestNewClientInsecureTLS(t *testing.T) {
 	tr2 := cSecure.http.Transport.(*http.Transport)
 	if tr2.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("expected InsecureSkipVerify=false")
+	}
+}
+
+// The job can ask not to verify the certificate, but not once the host is known to have a valid one.
+func TestVerifiedHost(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"cancel":false}`))
+	}))
+	defer srv.Close()
+	old := verifiedDir
+	verifiedDir = t.TempDir()
+	defer func() { verifiedDir = old }()
+
+	post := func() error {
+		c := NewClient(srv.URL, "token", true)
+		c.Retries = 0
+		_, err := c.Post(context.Background(), "progress", Progress{})
+		return err
+	}
+	if err := post(); err != nil {
+		t.Fatalf("host not verified yet: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(verifiedDir, "127.0.0.1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := post(); err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("verified host: expected a certificate error, got %v", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
 	}
 }
